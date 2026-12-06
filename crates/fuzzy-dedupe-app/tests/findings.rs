@@ -24,14 +24,15 @@ mod findings {
     use std::sync::{Arc, Mutex};
 
     use egui::accesskit::Role;
-    use egui::{Event, Key, Modifiers, Vec2};
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use fuzzy_dedupe_app::presentation::commands::{self, IntentQueue, Services};
     use fuzzy_dedupe_app::presentation::events;
     use fuzzy_dedupe_app::presentation::projections;
     use fuzzy_dedupe_app::presentation::state::{
-        ColumnId, DialogKind, PresentationState, RowId, ScanStage, SortKey, WorkspaceState,
+        ColumnId, DialogKind, MenuKind, PresentationState, RowId, ScanStage, SortKey,
+        WorkspaceState,
     };
     use fuzzy_dedupe_app::ui::widgets::dialog_host;
     use fuzzy_dedupe_app::ui::{glyphs, shell, theme};
@@ -1214,5 +1215,90 @@ mod findings {
                 assert!(status.is_none());
             }
         }
+    }
+
+    // ── Menus close from their own button (issue #66, ledger 9) ─────────
+
+    /// A user's click: the press and the release in separate frames, with
+    /// the rig's dispatch running between them. kittest's `click` sends
+    /// both in one frame, which hides a close on the press that the
+    /// release then undoes.
+    fn physical_click(h: &mut Ui, pos: Pos2) {
+        h.input_mut().events.push(Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.step();
+            h.step();
+        }
+        settle(h);
+    }
+
+    fn centre_of(h: &Ui, role: Role, label: &str) -> Pos2 {
+        h.get_by_role_and_label(role, label).rect().center()
+    }
+
+    /// A point on the status bar's empty right end, which reacts to
+    /// nothing: a press there is a press "elsewhere".
+    fn elsewhere(h: &Ui) -> Pos2 {
+        let size = h.ctx.content_rect().size();
+        Pos2::new(size.x - 4.0, size.y - 4.0)
+    }
+
+    /// Opens `kind` with a click on `button`, closes it with a second
+    /// click there, then reopens it and closes it with a press elsewhere.
+    #[track_caller]
+    fn toggles(h: &mut Ui, button: Pos2, kind: MenuKind) {
+        physical_click(h, button);
+        assert_eq!(state(h).dialog.menu(), Some(kind), "a click opens {kind:?}");
+        physical_click(h, button);
+        assert_eq!(
+            state(h).dialog.menu(),
+            None,
+            "a second click closes {kind:?}"
+        );
+        settle(h);
+        assert_eq!(state(h).dialog.menu(), None, "{kind:?} stays closed");
+        physical_click(h, button);
+        assert_eq!(state(h).dialog.menu(), Some(kind), "{kind:?} reopens");
+        let away = elsewhere(h);
+        physical_click(h, away);
+        assert_eq!(
+            state(h).dialog.menu(),
+            None,
+            "a press elsewhere closes {kind:?}"
+        );
+    }
+
+    #[test]
+    fn findings_menus_close_from_their_own_button() {
+        let mut h = launch(ScenarioKind::Design);
+        let actions = centre_of(&h, Role::Button, "Actions ▾");
+        toggles(&mut h, actions, MenuKind::Actions);
+        let sort = centre_of(&h, Role::Button, "Sort: Match type");
+        toggles(&mut h, sort, MenuKind::Sort);
+
+        // The first drawn member row's ⋯; which row it is does not matter.
+        let dots = h
+            .query_all_by_role_and_label(Role::Button, "Row menu")
+            .map(|n| n.rect().center())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("a member row's ⋯");
+        physical_click(&mut h, dots);
+        let row = state(&h).dialog.menu().expect("the row menu");
+        assert!(
+            matches!(row, MenuKind::Row(RowId::Member { .. })),
+            "{row:?}"
+        );
+        key(&mut h, Modifiers::NONE, Key::Escape);
+        toggles(&mut h, dots, row);
+
+        let menu = centre_of(&h, Role::Button, shell::MENU_ENTRY_NAME);
+        toggles(&mut h, menu, MenuKind::Main);
     }
 }
