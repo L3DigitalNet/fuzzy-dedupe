@@ -30,6 +30,7 @@ use fuzzy_dedupe_engine::compare::{
     AlignedComparison, Comparison, ComparisonOutcome, ComparisonRequest, Unavailable,
 };
 use fuzzy_dedupe_engine::review::ForecastFacts;
+use fuzzy_dedupe_engine::service::SubmitError;
 
 use crate::ui::dialogs::DialogDraft;
 use crate::ui::theme::Zoom;
@@ -700,7 +701,8 @@ pub struct ScanState {
 /// stopped and finished states.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CleanupPhase {
-    /// No plan requested.
+    /// No plan admitted yet. A refused request leaves whatever phase was
+    /// current; [`OperationState::plan_refused`] records the refusal.
     #[default]
     Idle,
     /// `BuildCleanupPlan` admitted; waiting for `PlanBuilt`.
@@ -737,6 +739,18 @@ pub struct OperationState {
     /// The last ended run: final items, the per-item journal (Show journal)
     /// and, through [`RunReport::summary`], "N moved · N failed".
     pub report: Option<Arc<RunReport>>,
+    /// Why the engine refused the latest `BuildCleanupPlan`, until a later
+    /// one is admitted or Review cleanup opens again.
+    ///
+    /// Written only by `commands::dispatch`, the one place that sees the
+    /// submit result: a refusal changes no other field here, because the
+    /// engine admitted nothing, so [`Self::phase`] alone cannot tell "asked
+    /// and refused" from "asked and waiting". Review cleanup reads it to say
+    /// the plan was not built instead of "Building the cleanup plan…".
+    /// Rejected: keeping it in the popup's draft, which is created by the
+    /// popup's `open` before the request it pushes is dispatched and never
+    /// sees the answer.
+    pub plan_refused: Option<SubmitError>,
 }
 
 impl OperationState {

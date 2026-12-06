@@ -14,9 +14,19 @@
 //!
 //! Everything shown is read from `OperationState` (C-06 events applied by
 //! `presentation/events.rs`) and the scan results; the only things this file
-//! sends are `BuildCleanupPlan` when it opens, `ExecuteApprovedPlan` when the
-//! user confirms, and `StopCleanup`. No control here, in any state, offers
-//! permanent deletion (FR-021, WH-007).
+//! sends are `BuildCleanupPlan` when it opens (and from Try again after the
+//! engine refused it), `ExecuteApprovedPlan` when the user confirms, and
+//! `StopCleanup`. No control here, in any state, offers permanent deletion
+//! (FR-021, WH-007).
+//!
+//! A refused plan request. The engine admits nothing then, so the phase
+//! stays where it was; the dispatcher records the refusal in
+//! `OperationState::plan_refused`, and while it is set (outside a run) the
+//! popup says the plan was not built and why, never "Building…". Asking
+//! again is the user's Try again, offered only where it can succeed (Busy,
+//! a scan not yet installed). Rejected: asking again by itself on every
+//! frame while Busy, which would hammer a full queue at the frame rate and
+//! needs a back-off this popup has no clock for.
 //!
 //! Visibility across runs. A run that stops reports its items in
 //! `RunReport`, but the revised plan that `OperationState` then holds keeps
@@ -37,9 +47,11 @@ use fuzzy_dedupe_domain::{
     FileId, Measurement, Member, PlanItem, PlanItemReason, PlanItemStatus, PlanRevision,
 };
 use fuzzy_dedupe_engine::cleanup_sim::{DialogStatus, RunReport};
-use fuzzy_dedupe_engine::service::{BuildCleanupPlan, EngineRequest, ExecuteApprovedPlan};
+use fuzzy_dedupe_engine::service::{
+    BuildCleanupPlan, EngineRequest, ExecuteApprovedPlan, SubmitError,
+};
 
-use crate::presentation::commands::UiIntent;
+use crate::presentation::commands::{self, UiIntent};
 use crate::presentation::state::{CleanupPhase, OperationState, QueueState, ScanState};
 use crate::ui::dialogs::{DialogCx, DialogResponse};
 use crate::ui::theme::{self, CompactStyle, Palette, Token};
@@ -106,6 +118,9 @@ pub fn open(cx: &mut DialogCx<'_>) -> Draft {
 /// `DialogDraft::title` in `ui/dialogs/mod.rs`.
 #[must_use]
 pub fn title(cx: &DialogCx<'_>) -> &'static str {
+    if refusal(cx.operation, cx.scan).is_some() {
+        return "Review cleanup";
+    }
     match cx.operation.phase {
         CleanupPhase::Idle | CleanupPhase::Building | CleanupPhase::Review => "Review cleanup",
         CleanupPhase::Running | CleanupPhase::Stopping => "Moving files to Trash",
@@ -146,6 +161,11 @@ pub fn show(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResp
     let rows = rows_for_pass(ui, draft, cx.operation);
     let view = View::new(ui, rows, cx);
     ui.spacing_mut().item_spacing.y = 12.0;
+    if let Some(err) = refusal(view.op, view.scan) {
+        view.refused(ui, err);
+        view.send(cx);
+        return DialogResponse::KeepOpen;
+    }
     match view.op.phase {
         CleanupPhase::Idle | CleanupPhase::Building => view.preparing(ui),
         CleanupPhase::Review => view.review(ui),
@@ -246,6 +266,25 @@ fn rows_for_pass(ui: &Ui, draft: &mut Draft, op: &OperationState) -> Arc<[PlanIt
     let rows: Arc<[PlanItem]> = merged_rows(op, &draft.runs).into();
     draft.rows = Some((key, Arc::clone(&rows)));
     rows
+}
+
+/// Why the plan this popup asked for was not built, while that is what the
+/// popup must show.
+///
+/// A run in progress wins: reopening the popup during a run shows that run
+/// and asks for no plan (see [`open`]), so a refusal recorded earlier is not
+/// about it. With no scan loaded nothing was asked, and [`View::preparing`]
+/// says so instead.
+fn refusal(op: &OperationState, scan: &ScanState) -> Option<SubmitError> {
+    let running = matches!(op.phase, CleanupPhase::Running | CleanupPhase::Stopping);
+    op.plan_refused.filter(|_| !running && scan.scan.is_some())
+}
+
+/// Whether asking again can succeed: a full queue drains, and a scan the
+/// review service does not hold yet is installed when its results arrive.
+/// A stopped engine or a stub module answers the same way every time.
+const fn retryable(err: SubmitError) -> bool {
+    matches!(err, SubmitError::Busy | SubmitError::ScanMismatch { .. })
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -397,12 +436,22 @@ impl View<'_> {
         self.rows.iter().filter(|r| r.status == status).count()
     }
 
+    /// Idle or Building with no refusal recorded. Idle with a scan loaded
+    /// means the plan request [`open`] pushed is still waiting for dispatch
+    /// later in the same frame, so "Building" is true of both.
     fn preparing(&self, ui: &mut Ui) {
         if self.scan.scan.is_none() {
             self.summary(ui, "No scan results are loaded, so nothing is queued.");
         } else {
             self.summary(ui, "Building the cleanup plan…");
         }
+    }
+
+    /// The engine refused the plan request: nothing is being built, and the
+    /// footer offers Try again when asking again can succeed.
+    fn refused(&self, ui: &mut Ui, err: SubmitError) {
+        self.summary(ui, "The cleanup plan was not built.");
+        self.supporting(ui, commands::submit_error_text(err));
     }
 
     fn review(&self, ui: &mut Ui) {
@@ -969,6 +1018,30 @@ impl View<'_> {
             CleanupPhase::Finished => moved_so_far("moved to Trash."),
         };
         let mut response = DialogResponse::KeepOpen;
+        if let Some(err) = refusal(op, self.scan) {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                self.supporting(ui, "Nothing has been removed.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if retryable(err)
+                        && let Some(scan) = self.scan.scan
+                        && ui.add(self.secondary_button("Try again", false)).clicked()
+                    {
+                        self.cx_push(UiIntent::Submit(EngineRequest::BuildCleanupPlan(
+                            BuildCleanupPlan { scan },
+                        )));
+                    }
+                    let cancel = ui.add(self.secondary_button("Cancel", true));
+                    if std::mem::take(&mut draft.focus_cancel) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        response = DialogResponse::Close;
+                    }
+                });
+            });
+            return response;
+        }
         // Both layouts centre on the cross axis and span the whole 30-unit
         // footer slot, so the note and the buttons share one centre line.
         // egui aligns a button's label by its Ui's layout, not the button's

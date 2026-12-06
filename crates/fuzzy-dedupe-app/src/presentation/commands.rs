@@ -24,7 +24,7 @@ use fuzzy_dedupe_domain::{
 };
 use fuzzy_dedupe_engine::compare::ComparisonRequest;
 use fuzzy_dedupe_engine::service::{
-    Engine, EngineRequest, ReviewCommand, ReviewStatus, SubmitError,
+    Engine, EngineRequest, Origin, ReviewCommand, ReviewStatus, SubmitError,
 };
 use fuzzy_dedupe_platform::dirs::AppDirs;
 use fuzzy_dedupe_platform::open::{Location, OpenHandle, Opener};
@@ -131,6 +131,15 @@ impl UiIntent {
             Self::Review { .. } => "Review",
             Self::Submit(_) => "Submit",
             Self::Quit => "Quit",
+        }
+    }
+
+    /// The engine request this intent submits, if it submits one.
+    #[must_use]
+    pub fn engine_request(&self) -> Option<EngineRequest> {
+        match self {
+            Self::Submit(request) => Some(request.clone()),
+            _ => None,
         }
     }
 }
@@ -322,8 +331,13 @@ pub fn dispatch(
             subject,
             invoker,
         } => {
-            if let Err(refused) = dialog_host::open(state, kind, subject, invoker, followups) {
-                tracing::debug!(?kind, ?refused, "popup request refused");
+            match dialog_host::open(state, kind, subject, invoker, followups) {
+                // A refusal belongs to one opening of Review cleanup: this
+                // opening asks again (or, during a run, shows the run), so
+                // the last opening's refusal must not be shown over it.
+                Ok(()) if kind == DialogKind::Cleanup => state.operation.plan_refused = None,
+                Ok(()) => {}
+                Err(refused) => tracing::debug!(?kind, ?refused, "popup request refused"),
             }
         }
         UiIntent::ToggleMenu { kind, invoker } => {
@@ -378,10 +392,12 @@ pub fn dispatch(
         UiIntent::Review { command, invoker } => {
             review(state, services, command, invoker, followups);
         }
-        UiIntent::Submit(request) => match services.engine.submit(request.clone()) {
-            Ok(origin) => events::note_submitted(state, origin, &request),
-            Err(err) => report_submit_error(state, err),
-        },
+        UiIntent::Submit(_) => {
+            if let Some(request) = intent.engine_request() {
+                let answer = services.engine.submit(request);
+                settle_submit(&intent, answer, state, services, followups);
+            }
+        }
         UiIntent::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
     }
 }
@@ -508,15 +524,49 @@ fn review(
     }
 }
 
+/// What the dispatcher does with the engine's answer to a submitting
+/// intent ([`UiIntent::engine_request`]); [`dispatch`] calls it with the
+/// answer of `Engine::submit`.
+///
+/// Public as the seam a test uses to stand in for a refusing engine: the
+/// facade has no injectable busy state, and its dispatcher drains the job
+/// channel too fast for a test to hold it full. Any other intent is
+/// ignored.
+pub fn settle_submit(
+    intent: &UiIntent,
+    answer: Result<Origin, SubmitError>,
+    state: &mut PresentationState,
+    services: &mut Services,
+    followups: &mut IntentQueue,
+) {
+    let _ = (services, followups);
+    let UiIntent::Submit(request) = intent else {
+        return;
+    };
+    if matches!(request, EngineRequest::BuildCleanupPlan(_)) {
+        state.operation.plan_refused = answer.err();
+    }
+    match answer {
+        Ok(origin) => events::note_submitted(state, origin, request),
+        Err(err) => report_submit_error(state, err),
+    }
+}
+
+/// The status-bar wording for a refused request, which Review cleanup also
+/// shows inside the popup for a refused plan.
+#[must_use]
+pub const fn submit_error_text(err: SubmitError) -> &'static str {
+    match err {
+        SubmitError::Busy => "Busy; try again in a moment.",
+        SubmitError::NotImplemented(_) => "That action is not available yet.",
+        SubmitError::ScanMismatch { .. } => "The results changed; review again.",
+        SubmitError::Stopped => "The engine stopped; restart Fuzzy DeDupe.",
+    }
+}
+
 fn report_submit_error(state: &mut PresentationState, err: SubmitError) {
     tracing::warn!(?err, "engine request not admitted");
-    let text = match err {
-        SubmitError::Busy => "Busy; try again in a moment.".to_owned(),
-        SubmitError::NotImplemented(_) => "That action is not available yet.".to_owned(),
-        SubmitError::ScanMismatch { .. } => "The results changed; review again.".to_owned(),
-        SubmitError::Stopped => "The engine stopped; restart Fuzzy DeDupe.".to_owned(),
-    };
-    state.status = Some(error(text));
+    state.status = Some(error(submit_error_text(err).to_owned()));
 }
 
 /// The actions bound to global chords (spec §11.10, Global scope).
