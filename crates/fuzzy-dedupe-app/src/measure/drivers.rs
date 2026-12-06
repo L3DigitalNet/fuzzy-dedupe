@@ -136,7 +136,7 @@ impl T3Subjects {
         let results = &scenario.results;
         let unique_text = results.groups.iter().find_map(|group| {
             group.members.iter().find_map(|member| {
-                let link = member.link().filter(|link| link.unique_lines > 0)?;
+                let link = member.link().filter(|link| link.unique_lines > Some(0))?;
                 let counterpart = group.member(link.counterpart)?;
                 Some(UniqueTextSubject {
                     scan: results.scan,

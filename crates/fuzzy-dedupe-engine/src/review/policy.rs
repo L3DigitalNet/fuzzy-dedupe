@@ -142,8 +142,9 @@ struct Approval {
 /// binding of the Original-mode comparison that supplied
 /// `link.unique_lines`, set only when the pair has no direct edge; with an
 /// edge the count is the edge's own and `measured` is `None`, and so it is
-/// when no Original-mode comparison of the pair was accepted. See
-/// [`ReviewState::unique_now`].
+/// when no Original-mode comparison of the pair was accepted. The stored
+/// count is the last one measured, not necessarily the current one: only
+/// [`ReviewState::link`] decides whether it still describes the pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Chosen {
     link: CounterpartLink,
@@ -716,22 +717,46 @@ impl ReviewState {
         self.link(group, file).map(|l| l.counterpart)
     }
 
+    /// The row's current link, as published in every `FileReviewState` and
+    /// as every review decision reads it. Its `unique_lines` is the Unique
+    /// count against the counterpart if known. With a direct edge it is the
+    /// edge's own value, as for every rule link. Without one (a Compare
+    /// choice of an unmeasured member) it is the reviewed Original-mode
+    /// comparison's count, valid only while that comparison's binding is
+    /// the pair's current one: a snapshot or rules change makes it unknown
+    /// until fresh Original-mode evidence for the pair is accepted. A choice
+    /// made on Normalized evidence alone has no `measured` binding, so its
+    /// count is unknown (settled interpretation 9).
+    ///
+    /// Deciding currency here, rather than in a separate gate-side query
+    /// over the stored link, is what keeps Findings and the gate in
+    /// agreement: the Unique value the app shows and the one
+    /// [`Self::needs_review`] tests are the same field. Rejected: a stored
+    /// placeholder 0 for an unknown count, which the gate ignored but
+    /// Findings showed next to Review first. And because `commit` diffs
+    /// rows, a count going stale is itself a reported row change.
     fn link(&self, group: usize, file: FileId) -> Option<CounterpartLink> {
         let reference = self.references[group];
         if file == reference {
             return None;
         }
-        if let Some(chosen) = self.chosen.get(&file) {
-            return Some(chosen.link);
-        }
         let g = self.group(group);
+        if let Some(chosen) = self.chosen.get(&file) {
+            let mut link = chosen.link;
+            let current = g.edge_between(file, link.counterpart).is_some()
+                || chosen.measured == Some(self.binding_against(file, link.counterpart));
+            if !current {
+                link.unique_lines = None;
+            }
+            return Some(link);
+        }
         let counterpart = rule_counterpart(&g.edges, reference, file)?;
         let edge = g.edge_between(file, counterpart)?;
         Some(CounterpartLink {
             counterpart,
             basis: CounterpartBasis::Rule,
             measurement: edge.measurement_from(file),
-            unique_lines: edge.unique_lines_of(file).unwrap_or(0),
+            unique_lines: edge.unique_lines_of(file),
         })
     }
 
@@ -766,7 +791,8 @@ impl ReviewState {
     /// Review unique text first unless its match with its current
     /// counterpart is Same bytes or its Unique count there is known to be 0.
     /// An unknown count needs review, the safe direction: removing the row
-    /// could lose lines nobody has seen.
+    /// could lose lines nobody has seen. The count is the published link's
+    /// own, whose currency [`Self::link`] decides.
     fn needs_review(&self, group: usize, file: FileId) -> bool {
         let Some(link) = self.link(group, file) else {
             return false;
@@ -775,28 +801,7 @@ impl ReviewState {
             .group(group)
             .edge_between(file, link.counterpart)
             .is_some_and(|e| matches!(e.measurement, Measurement::Identical(_)));
-        !identical && self.unique_now(group, file, link) != Some(0)
-    }
-
-    /// The row's Unique count against `link`'s counterpart, if known. With
-    /// a direct edge it is the edge's own value, as for every rule link.
-    /// Without one (a Compare choice of an unmeasured member) it is the
-    /// reviewed Original-mode comparison's count, valid only while that
-    /// comparison's binding is the pair's current one: a snapshot or rules
-    /// change makes it unknown until fresh Original-mode evidence for the
-    /// pair is accepted. A choice made on Normalized evidence alone has no
-    /// `measured` binding, so its count is unknown (settled
-    /// interpretation 9).
-    fn unique_now(&self, group: usize, file: FileId, link: CounterpartLink) -> Option<u64> {
-        if self
-            .group(group)
-            .edge_between(file, link.counterpart)
-            .is_some()
-        {
-            return Some(link.unique_lines);
-        }
-        let measured = self.chosen.get(&file)?.measured?;
-        (measured == self.binding_against(file, link.counterpart)).then_some(link.unique_lines)
+        !identical && link.unique_lines != Some(0)
     }
 
     /// I-2: folder-protected, or holding a per-file Protect, which is valid
@@ -888,7 +893,7 @@ impl ReviewState {
         let measurement = reviewed.filter(|p| edge.is_none() && p.mode == CompareMode::Original);
         if self.counterpart(group, file) == Some(counterpart) {
             if let (Some(pair), Some(chosen)) = (measurement, self.chosen.get_mut(&file)) {
-                chosen.link.unique_lines = pair.unique_lines;
+                chosen.link.unique_lines = Some(pair.unique_lines);
                 chosen.measured = Some(pair.binding());
             }
             return false;
@@ -897,18 +902,15 @@ impl ReviewState {
         // then comes from the Original-mode comparison the user reviewed.
         // Without one (Normalized evidence, or none, which is unreachable
         // because a request without evidence must name the current
-        // counterpart) the count stays unknown through `measured`. The 0
-        // stored in the link then is a placeholder that `unique_now` never
-        // returns, so no review decision reads it; `CounterpartLink` has no
-        // unknown value, so presentation still shows it as the row's Unique.
+        // counterpart) the count is `None`: unknown, so the row needs
+        // review and Findings shows no Unique value rather than 0.
         let link = CounterpartLink {
             counterpart,
             basis: CounterpartBasis::ReviewedInCompare,
             measurement: edge.and_then(|e| e.measurement_from(file)),
             unique_lines: edge
                 .and_then(|e| e.unique_lines_of(file))
-                .or_else(|| measurement.map(|p| p.unique_lines))
-                .unwrap_or(0),
+                .or_else(|| measurement.map(|p| p.unique_lines)),
         };
         let measured = measurement.map(ReviewedPair::binding);
         self.chosen.insert(file, Chosen { link, measured });

@@ -1635,7 +1635,7 @@ mod integration {
                             counterpart,
                             basis: CounterpartBasis::Rule,
                             measurement: Some(similar.mirrored()),
-                            unique_lines: unique,
+                            unique_lines: Some(unique),
                         }),
                     ),
                 ],

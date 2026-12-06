@@ -587,9 +587,9 @@ mod findings {
                 Some(Measurement::Containment { .. }) => format!("Contains {name}"),
             };
             let unique = match link.unique_lines {
-                0 => "—".to_owned(),
-                1 => "1 line".to_owned(),
-                n => format!("{} lines", projections::thousands(n)),
+                None | Some(0) => "—".to_owned(),
+                Some(1) => "1 line".to_owned(),
+                Some(n) => format!("{} lines", projections::thousands(n)),
             };
             (matched, unique)
         }

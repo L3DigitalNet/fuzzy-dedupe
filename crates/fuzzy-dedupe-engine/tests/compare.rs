@@ -331,7 +331,10 @@ mod compare {
         for group in &scenario.results.groups {
             for member in &group.members {
                 if let Some(link) = member.link() {
-                    out.push((member.file, link.counterpart, link.unique_lines));
+                    let unique = link
+                        .unique_lines
+                        .expect("a scan-time link has its edge's count");
+                    out.push((member.file, link.counterpart, unique));
                 }
             }
             for edge in &group.edges {
@@ -388,7 +391,7 @@ mod compare {
             .expect("a member row");
         let file = member.file;
         if let fuzzy_dedupe_domain::MemberRole::Member(link) = &mut member.role {
-            link.unique_lines += 1;
+            link.unique_lines = link.unique_lines.map(|n| n + 1);
         }
         let found = mismatches(&scenario);
         assert_eq!(found.len(), 1, "{found:?}");
@@ -413,7 +416,7 @@ mod compare {
                     let got = await_comparison(&mut engine, id, &mut Vec::new());
                     assert_eq!(got.request, req);
                     assert_eq!(
-                        ready(&got).only_in_b.count(),
+                        Some(ready(&got).only_in_b.count()),
                         link.unique_lines,
                         "{kind:?} {:?}",
                         member.name
@@ -1083,14 +1086,24 @@ mod compare {
                 .expect("the compared group");
             let link = group.member(pair.b).and_then(|m| m.link()).expect("member");
             assert_eq!(link.counterpart, pair.a, "the draft's counterpart is A");
-            return vec![(pair.b, pair.a, link.unique_lines)];
+            let unique = link
+                .unique_lines
+                .expect("a scan-time link has its edge's count");
+            return vec![(pair.b, pair.a, unique)];
         }
         scenario
             .results
             .groups
             .iter()
             .flat_map(|g| g.members.iter())
-            .filter_map(|m| m.link().map(|l| (m.file, l.counterpart, l.unique_lines)))
+            .filter_map(|m| {
+                m.link().map(|l| {
+                    let unique = l
+                        .unique_lines
+                        .expect("a scan-time link has its edge's count");
+                    (m.file, l.counterpart, unique)
+                })
+            })
             .collect()
     }
 
@@ -1204,7 +1217,7 @@ mod compare {
         scenario: &Scenario,
         target: FileId,
         counterpart: FileId,
-    ) -> (u64, AlignedComparison) {
+    ) -> (Option<u64>, AlignedComparison) {
         let req = request_for(scenario, target, counterpart);
         let (id, model) = compare_recorded(engine, req);
         let outcome = engine.review(ReviewCommand::KeepBoth {
@@ -1246,7 +1259,7 @@ mod compare {
         let (target, counterpart) = (named("Minutes_final.txt"), named("Minutes.txt"));
         assert!(chain.edge_between(target, counterpart).is_none());
         let (recorded, model) = reaim(&mut engine, &scenario, target, counterpart);
-        assert_eq!(recorded, model.only_in_b.count());
+        assert_eq!(recorded, Some(model.only_in_b.count()));
         assert_eq!((model.a.file, model.b.file), (counterpart, target));
     }
 
@@ -1284,8 +1297,8 @@ mod compare {
                 )
                 .len() as u64;
                 let why = format!("{kind:?} target {target:?} counterpart {counterpart:?}");
-                assert_eq!(recorded, oracle, "{why}");
-                assert_eq!(recorded, model.only_in_b.count(), "{why}");
+                assert_eq!(recorded, Some(oracle), "{why}");
+                assert_eq!(recorded, Some(model.only_in_b.count()), "{why}");
                 if model.only_in_a.count() != model.only_in_b.count() {
                     asymmetric += 1;
                 }

@@ -301,7 +301,9 @@ pub struct MemberView {
     /// `None` on the reference row, and for a counterpart without a direct
     /// match, which shows no invented score (§10.1).
     pub measurement: Option<Measurement>,
-    /// Lines of this file missing from its counterpart.
+    /// Lines of this file missing from its counterpart. `None` on the
+    /// reference row, and when the count against the counterpart is not
+    /// known, which is never the same as 0.
     pub unique: Option<u64>,
 }
 
@@ -323,7 +325,10 @@ pub fn current_reference(group: &Group, queue: &QueueState) -> Option<FileId> {
 ///
 /// Match and Unique are the link's own: the review service builds every
 /// link from the direct edge when one exists, and from the reviewed
-/// comparison when none does, which shows no invented score (§10.1).
+/// comparison when none does, which shows no invented score (§10.1). A
+/// `None` Unique on a member row means the count is not known (the review
+/// service then requires Review unique text), not that there is none, so
+/// nothing here may default it to 0.
 #[must_use]
 pub fn member_view(group: &Group, queue: &QueueState, member: &Member) -> MemberView {
     let reference = current_reference(group, queue).unwrap_or(member.file);
@@ -332,7 +337,7 @@ pub fn member_view(group: &Group, queue: &QueueState, member: &Member) -> Member
             reference,
             counterpart: Some(link.counterpart),
             measurement: link.measurement,
-            unique: Some(link.unique_lines),
+            unique: link.unique_lines,
         },
         _ => MemberView {
             reference,

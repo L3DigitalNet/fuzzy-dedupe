@@ -259,8 +259,13 @@ pub struct CounterpartLink {
     /// show no invented score (§10.1); a `Rule` link always has one.
     pub measurement: Option<Measurement>,
     /// §10.1 unique lines of this member against the counterpart: the
-    /// Findings Unique column.
-    pub unique_lines: u64,
+    /// Findings Unique column. `None` means not known, never "none": a
+    /// Compare-chosen counterpart with no direct edge that no current
+    /// Original-mode comparison measured. The review service publishes
+    /// exactly the count its Review unique text gate reads, so a row with
+    /// `None` needs review, and presentation must not show it as 0. A
+    /// `Rule` link always has an edge and so always `Some`.
+    pub unique_lines: Option<u64>,
 }
 
 /// A member's role in its group.
@@ -317,9 +322,11 @@ impl Member {
         self.link().and_then(|l| l.measurement.as_ref())
     }
 
+    /// `None` for the reference and for a member whose count against its
+    /// counterpart is not known ([`CounterpartLink::unique_lines`]).
     #[must_use]
     pub fn unique_lines(&self) -> Option<u64> {
-        self.link().map(|l| l.unique_lines)
+        self.link().and_then(|l| l.unique_lines)
     }
 
     /// The row's exact-byte verification level: present only when its match

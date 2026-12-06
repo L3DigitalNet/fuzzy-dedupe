@@ -331,7 +331,8 @@ mod design_scenario {
             );
             let computed = unique_lines(rendered.get(m.file), rendered.get(link.counterpart));
             assert_eq!(
-                link.unique_lines, computed,
+                link.unique_lines,
+                Some(computed),
                 "{at}: {} declared Unique is not the §10.1 count",
                 m.name
             );

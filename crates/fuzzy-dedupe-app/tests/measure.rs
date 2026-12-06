@@ -719,7 +719,10 @@ mod measure {
                             .and_then(|m| m.link())
                             .expect("target is a member");
                         assert_eq!(link.counterpart, subject.counterpart);
-                        assert!(link.unique_lines > 0, "a pair with unique text");
+                        assert!(
+                            link.unique_lines.is_some_and(|n| n > 0),
+                            "a pair with unique text"
+                        );
                         assert_eq!(
                             Some(subject.comparison(CompareMode::Original)),
                             commands::comparison_request(
