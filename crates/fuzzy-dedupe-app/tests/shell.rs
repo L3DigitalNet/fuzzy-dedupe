@@ -19,6 +19,7 @@ mod shell {
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use eframe::App as _;
     use egui::accesskit::Role;
     use egui::{Event, Key, Modifiers, Theme, Vec2, ViewportCommand, ViewportId};
     use egui_kittest::Harness;
@@ -31,6 +32,7 @@ mod shell {
         Chord, GLOBAL_KEYMAP, IntentQueue, SHORTCUT_TABLE, ShortcutScope, UiIntent,
     };
     use fuzzy_dedupe_app::presentation::events::{self, Applied};
+    use fuzzy_dedupe_app::presentation::preferences;
     use fuzzy_dedupe_app::presentation::state::{
         CleanupPhase, DefaultAction, DialogKind, DialogSubject, MenuKind, PresentationState,
         ScanStage, ThemeOverride, UniqueTextSubject, WorkspaceState,
@@ -778,6 +780,74 @@ mod shell {
         };
         assert_eq!(events::apply(&mut s, event), Applied::Installed);
         assert_eq!(s.scan.stage, ScanStage::Running);
+    }
+
+    // ── Preferences writes and startup load ─────────────────────────────
+
+    /// A log sink for a thread-scoped subscriber; the app's preference
+    /// load and writes run on the calling thread.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).expect("UTF-8 log")
+        }
+
+        /// Runs `f` with this sink as the thread's subscriber, at debug.
+        fn during<T>(&self, f: impl FnOnce() -> T) -> T {
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, f)
+        }
+    }
+
+    /// Makes every preferences write in `dirs` fail: a directory stands
+    /// where the file goes, which the app-owned writer refuses to replace.
+    fn block_preferences(dirs: &AppDirs) {
+        let target = dirs.config_dir().join(preferences::FILE_NAME);
+        AppFiles::new(dirs)
+            .ensure_dir(&target)
+            .expect("blocking directory created");
+    }
+
+    /// A write that keeps failing warns once for the streak, the forced
+    /// exit write included, instead of once per attempt.
+    #[test]
+    fn shell_a_failing_preferences_write_warns_once_per_streak() {
+        let (mut h, fixture) = launch("prefs-blocked");
+        block_preferences(&fixture.dirs);
+        let log = Captured::default();
+        log.during(|| {
+            for _ in 0..3 {
+                app_mut(&mut h).push_intent(UiIntent::ZoomIn);
+                h.run();
+            }
+            app_mut(&mut h).on_exit();
+        });
+        let text = log.text();
+        let warnings = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("preferences not written"))
+            .count();
+        assert_eq!(warnings, 1, "{text}");
+        // The exit write was still attempted, and logged at debug.
+        assert!(text.contains("preferences still not written"), "{text}");
     }
 
     // ── Round 2: comparison, cleanup, NeedsReview, subjects ─────────────

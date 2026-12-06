@@ -312,7 +312,11 @@ pub struct FuzzyDedupeApp {
     /// The preferences as last written (or loaded); a difference is a
     /// change to write.
     saved_preferences: PreferencesState,
-    last_preferences_write: Option<Instant>,
+    /// When the last write was tried, successful or not.
+    last_preferences_attempt: Option<Instant>,
+    /// Failed writes since the last success: the backoff's exponent, and
+    /// what keeps a failure streak to one warning.
+    preferences_failures: u32,
     /// The window as `record_window` last saw it.
     observed_window: WindowObserver,
 }
@@ -320,6 +324,26 @@ pub struct FuzzyDedupeApp {
 /// Preference writes happen at most this often while a value keeps
 /// changing (a window drag resizes every frame), and once more on exit.
 pub const PREFERENCES_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest wait between retries of a failing preferences write.
+pub const PREFERENCES_RETRY_CAP: Duration = Duration::from_mins(1);
+
+/// How long after a write attempt the next may start, given the failed
+/// writes in a row so far: [`PREFERENCES_WRITE_INTERVAL`] with none, then
+/// doubling from it per failure (2 s, 4 s, 8 s, ...) up to
+/// [`PREFERENCES_RETRY_CAP`].
+///
+/// A failed write leaves the preferences unsaved, so without a backoff the
+/// throttle alone retried, and warned, every second for as long as the
+/// disk stayed full or read-only.
+#[must_use]
+pub fn preferences_write_delay(failures: u32) -> Duration {
+    // 2^16 s is far past the cap; the bound keeps the shift in range.
+    let factor = 1_u32 << failures.min(16);
+    PREFERENCES_WRITE_INTERVAL
+        .saturating_mul(factor)
+        .min(PREFERENCES_RETRY_CAP)
+}
 
 /// Rounds of follow-up intents dispatched per frame: an intent's dispatch
 /// may queue more (a popup's `open` asking for its comparison), which may
@@ -397,7 +421,8 @@ impl FuzzyDedupeApp {
             intents_last_frame: 0,
             cpu_usage: None,
             saved_preferences,
-            last_preferences_write: None,
+            last_preferences_attempt: None,
+            preferences_failures: 0,
             observed_window: WindowObserver::default(),
         })
     }
@@ -488,26 +513,47 @@ impl FuzzyDedupeApp {
         }
     }
 
-    /// Writes changed preferences through T20's `preferences::store`, at
-    /// most once per [`PREFERENCES_WRITE_INTERVAL`] unless `force`. A failed
-    /// write is logged and retried on the next change (C-08: a failure is
-    /// never fatal). Writes nothing, not even on exit, while the hook
-    /// isolates the preferences (a measurement run).
+    /// Writes changed preferences through T20's `preferences::store`, no
+    /// sooner after the last attempt than [`preferences_write_delay`]
+    /// allows, unless `force` (the exit write, always attempted). A failed
+    /// write is retried with that backoff while the preferences still
+    /// differ (C-08: a failure is never fatal); the first failure of a
+    /// streak warns and later ones log at debug, so a read-only disk costs
+    /// one warning, not one a second. Writes nothing, not even on exit,
+    /// while the hook isolates the preferences (a measurement run).
     fn write_preferences(&mut self, force: bool) {
         if self.measure.isolates_preferences() || self.state.preferences == self.saved_preferences {
             return;
         }
+        let delay = preferences_write_delay(self.preferences_failures);
         let due = self
-            .last_preferences_write
-            .is_none_or(|at| at.elapsed() >= PREFERENCES_WRITE_INTERVAL);
+            .last_preferences_attempt
+            .is_none_or(|at| at.elapsed() >= delay);
         if !force && !due {
             return;
         }
-        self.last_preferences_write = Some(Instant::now());
+        self.last_preferences_attempt = Some(Instant::now());
         let files = AppFiles::new(&self.services.dirs);
         match preferences::store(&files, &self.services.dirs, &self.state.preferences) {
-            Ok(()) => self.saved_preferences = self.state.preferences.clone(),
-            Err(err) => tracing::warn!(%err, "preferences not written"),
+            Ok(()) => {
+                if self.preferences_failures > 0 {
+                    tracing::info!(
+                        failures = self.preferences_failures,
+                        "preferences written after failed attempts"
+                    );
+                }
+                self.preferences_failures = 0;
+                self.saved_preferences = self.state.preferences.clone();
+            }
+            Err(err) => {
+                self.preferences_failures = self.preferences_failures.saturating_add(1);
+                let failures = self.preferences_failures;
+                if failures == 1 {
+                    tracing::warn!(%err, "preferences not written; retrying with backoff");
+                } else {
+                    tracing::debug!(%err, failures, "preferences still not written");
+                }
+            }
         }
     }
 
@@ -838,7 +884,10 @@ pub fn run() -> eframe::Result {
 mod tests {
     use egui::Vec2;
 
-    use super::{WindowObserver, WindowReport, observe_window, unzoomed_size};
+    use super::{
+        PREFERENCES_RETRY_CAP, PREFERENCES_WRITE_INTERVAL, WindowObserver, WindowReport,
+        observe_window, preferences_write_delay, unzoomed_size,
+    };
     use crate::presentation::state::WindowPreference;
 
     /// A pass's report for a window `logical` logical pixels in size,
@@ -940,5 +989,15 @@ mod tests {
                 maximized: true,
             })
         );
+    }
+
+    #[test]
+    fn preferences_retries_back_off_exponentially_to_the_cap() {
+        assert_eq!(preferences_write_delay(0), PREFERENCES_WRITE_INTERVAL);
+        let seconds: Vec<u64> = (1..=7)
+            .map(|n| preferences_write_delay(n).as_secs())
+            .collect();
+        assert_eq!(seconds, [2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(preferences_write_delay(u32::MAX), PREFERENCES_RETRY_CAP);
     }
 }
