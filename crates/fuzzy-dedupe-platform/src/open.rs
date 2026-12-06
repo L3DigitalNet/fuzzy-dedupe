@@ -26,9 +26,10 @@
 //! bounded ([`JOB_QUEUE_CAPACITY`], [`MAX_LIVE_CHILDREN`]): excess opens are
 //! answered [`OpenError::Busy`] at once.
 //!
-//! Untested residue: reaping and the live-process cap act only on real
-//! children, and the C-09 guard bars spawning a process in tests, so no
-//! test exercises them.
+//! The C-09 guard bars spawning a process in tests, so the unit tests run
+//! the launch worker and the reaper over a stand-in child ([`Reap`]) and an
+//! injected launch. Untested residue: `Reap` for a real
+//! `std::process::Child` and `xdg-open` itself.
 //!
 //! Threat model: a folder target is checked, then handed to `xdg-open`,
 //! which resolves the path again. Another process running as the same user
@@ -171,6 +172,36 @@ const REAP_INTERVAL: Duration = Duration::from_millis(500);
 /// blocking validation without launching anything.
 type Validate = Arc<dyn Fn(&Location) -> Result<(), OpenError> + Send + Sync>;
 
+/// Start the opener for an already checked target; [`launch`] in
+/// production. A parameter, with the child type, only so the unit tests can
+/// drive the launch worker without spawning a process (C-09).
+type Launch<C> = Box<dyn Fn(&Location) -> Result<C, OpenError> + Send>;
+
+/// A launched child as the launch worker and the reaper see it.
+trait Reap: Send + 'static {
+    /// Collect the child if it has exited. `true` once it no longer counts
+    /// as live: it exited and is now reaped, or it can no longer be waited
+    /// on at all.
+    fn reap(&mut self) -> bool;
+}
+
+impl Reap for std::process::Child {
+    fn reap(&mut self) -> bool {
+        !matches!(self.try_wait(), Ok(None))
+    }
+}
+
+/// Drop every child in `children` that [`Reap::reap`] collects, and release
+/// its slot in `live`. The one place a live count is given back: the launch
+/// worker counts each child it launches, whichever of the reaper or its
+/// own stranded list then owns it, so both must release through here or
+/// the count only grows and every open ends as [`OpenError::Busy`].
+fn reap_exited<C: Reap>(children: &mut Vec<C>, live: &AtomicUsize) {
+    let before = children.len();
+    children.retain_mut(|child| !child.reap());
+    live.fetch_sub(before - children.len(), Ordering::SeqCst);
+}
+
 /// The `xdg-open` implementation of [`Opener`], backed by two persistent
 /// threads: a launch worker (validate, spawn, answer, notify) and a reaper
 /// that owns every child. Keeping them apart means a validation stalled on
@@ -192,6 +223,13 @@ impl SystemOpener {
     }
 
     fn start_with(validate: Validate) -> Result<Self, OpenError> {
+        Self::start_with_launch(validate, Box::new(launch))
+    }
+
+    fn start_with_launch<C: Reap>(
+        validate: Validate,
+        launch: Launch<C>,
+    ) -> Result<Self, OpenError> {
         let live = Arc::new(AtomicUsize::new(0));
         let (to_reaper, children) = mpsc::channel();
         let reaper_live = Arc::clone(&live);
@@ -205,7 +243,7 @@ impl SystemOpener {
         let (jobs, rx) = mpsc::sync_channel(JOB_QUEUE_CAPACITY);
         std::thread::Builder::new()
             .name("opener".to_owned())
-            .spawn(move || launch_worker(&rx, &validate, &to_reaper, &live))
+            .spawn(move || launch_worker(&rx, &validate, &launch, &to_reaper, &live))
             .map_err(OpenError::WorkerUnavailable)?;
         Ok(Self { jobs })
     }
@@ -257,21 +295,25 @@ fn run_notify(notify: Box<dyn FnOnce() + Send>) {
 
 /// The launch worker: validate, enforce [`MAX_LIVE_CHILDREN`], spawn, hand
 /// the child to the reaper, answer and notify, one job at a time.
-fn launch_worker(
+fn launch_worker<C: Reap>(
     rx: &Receiver<Job>,
     validate: &Validate,
-    to_reaper: &mpsc::Sender<std::process::Child>,
+    launch: &Launch<C>,
+    to_reaper: &mpsc::Sender<C>,
     live: &AtomicUsize,
 ) {
     // Children the reaper could not take because it died; owned and reaped
-    // here instead, so none is ever left unwaited.
-    let mut stranded: Vec<std::process::Child> = Vec::new();
+    // here instead, so none is ever left unwaited. They are reaped before
+    // each job's cap check, so a slot freed by an exited stranded child is
+    // available to that very job.
+    let mut stranded: Vec<C> = Vec::new();
     for job in rx {
         let Job {
             location,
             reply,
             notify,
         } = job;
+        reap_exited(&mut stranded, live);
         // A panic in one job must not end the worker.
         let result = catch_unwind(AssertUnwindSafe(|| {
             validate(&location)?;
@@ -287,7 +329,6 @@ fn launch_worker(
                 stranded.push(child);
             }
         });
-        stranded.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         answer(&reply, result, notify);
     }
 }
@@ -298,8 +339,8 @@ fn launch_worker(
 /// wakes every [`REAP_INTERVAL`] to collect exited children, so none stays
 /// a zombie for long. Once the launch worker is gone it keeps reaping until
 /// its last child has exited, then ends.
-fn reaper(children_rx: &Receiver<std::process::Child>, live: &AtomicUsize) {
-    let mut children: Vec<std::process::Child> = Vec::new();
+fn reaper<C: Reap>(children_rx: &Receiver<C>, live: &AtomicUsize) {
+    let mut children: Vec<C> = Vec::new();
     let mut open = true;
     while open || !children.is_empty() {
         if !open {
@@ -316,12 +357,7 @@ fn reaper(children_rx: &Receiver<std::process::Child>, live: &AtomicUsize) {
                 Err(RecvTimeoutError::Disconnected) => open = false,
             }
         }
-        // Keep a child while it is still running; an exited child is now
-        // reaped, and a `try_wait` error means it can no longer be waited
-        // on at all. Either way it no longer counts as live.
-        let before = children.len();
-        children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        live.fetch_sub(before - children.len(), Ordering::SeqCst);
+        reap_exited(&mut children, live);
     }
 }
 
@@ -428,12 +464,16 @@ fn launch(location: &Location) -> Result<std::process::Child, OpenError> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::Sender;
     use std::time::Instant;
 
     use super::*;
 
-    const DEADLINE: Duration = Duration::from_secs(10);
+    /// Hang guard only: every wait is decided by an event, and this bound
+    /// just turns a hang into a failure, generous so a loaded CI worker
+    /// never trips it (spec §11.9: CI does not gate on performance).
+    const DEADLINE: Duration = Duration::from_secs(30);
 
     fn wait(handle: &mut OpenHandle) -> Result<(), OpenError> {
         let deadline = Instant::now() + DEADLINE;
@@ -472,13 +512,24 @@ mod tests {
             handles.push(opener.open(target(), quiet()));
         }
 
+        // The worker stays held until the releases below, which are sent
+        // only after this open returned, so an `open` that blocked on the
+        // full queue would never return. It runs on a helper thread so such
+        // a regression fails at the hang guard instead of hanging the test;
+        // no elapsed-time bound decides it.
         let (signal, woken): (Sender<()>, _) = mpsc::channel();
-        let started = Instant::now();
-        let mut busy = opener.open(target(), Box::new(move || signal.send(()).expect("signal")));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "open never blocks"
-        );
+        // Not a scoped thread: a scope joins its threads even while the
+        // test panics, which would turn the hang guard back into a hang.
+        let (returned, open_returned) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let busy = opener.open(target(), Box::new(move || signal.send(()).expect("signal")));
+            let _ = returned.send(busy);
+            opener
+        });
+        let mut busy = open_returned
+            .recv_timeout(DEADLINE)
+            .expect("open never blocks");
+        let _opener = caller.join().expect("caller thread");
         woken.recv_timeout(DEADLINE).expect("Busy is notified");
         assert!(matches!(busy.poll(), Some(Err(OpenError::Busy))));
 
@@ -488,5 +539,66 @@ mod tests {
         for handle in &mut handles {
             assert!(matches!(wait(handle), Err(OpenError::NotHttps(_))));
         }
+    }
+
+    /// A stand-in child that counts as running until its shared flag is set.
+    struct FakeChild(Arc<AtomicBool>);
+
+    impl Reap for FakeChild {
+        fn reap(&mut self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Children stranded with the launch worker after the reaper died give
+    /// their live slots back once they exit. Before `reap_exited` was shared,
+    /// the worker dropped an exited stranded child without releasing its
+    /// slot, so after [`MAX_LIVE_CHILDREN`] launches every open was `Busy`
+    /// for good.
+    #[test]
+    fn stranded_children_release_their_live_slots() {
+        // The reaper is gone before the first launch: its receiving end is
+        // dropped, so every child stays stranded with the launch worker.
+        let (to_reaper, reaper_end) = mpsc::channel::<FakeChild>();
+        drop(reaper_end);
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&exited);
+        let launch: Launch<FakeChild> = Box::new(move |_| Ok(FakeChild(Arc::clone(&flag))));
+        let validate: Validate = Arc::new(|_| Ok(()));
+        let live = Arc::new(AtomicUsize::new(0));
+        let worker_live = Arc::clone(&live);
+        let (jobs, rx) = mpsc::sync_channel(JOB_QUEUE_CAPACITY);
+        let worker = std::thread::spawn(move || {
+            launch_worker(&rx, &validate, &launch, &to_reaper, &worker_live);
+        });
+        // One job at a time, each awaited, so the worker's state between
+        // jobs is fixed by the order of the calls alone.
+        let open = || -> Result<(), OpenError> {
+            let (reply, answered) = mpsc::sync_channel(1);
+            let job = Job {
+                location: Location::WebAddress("https://example.com/".to_owned()),
+                reply,
+                notify: Box::new(|| {}),
+            };
+            jobs.send(job).expect("worker alive");
+            answered.recv_timeout(DEADLINE).expect("answered")
+        };
+
+        for _ in 0..MAX_LIVE_CHILDREN {
+            open().expect("launched");
+        }
+        assert!(matches!(open(), Err(OpenError::Busy)));
+        assert_eq!(live.load(Ordering::SeqCst), MAX_LIVE_CHILDREN);
+
+        exited.store(true, Ordering::SeqCst);
+        open().expect("the exited children's slots are free again");
+        // Only the child just launched is counted; it exits at once too and
+        // is released before the next job.
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        open().expect("still accepting");
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        drop(jobs);
+        worker.join().expect("worker ends with its queue");
     }
 }
