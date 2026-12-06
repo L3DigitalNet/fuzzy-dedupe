@@ -22,8 +22,13 @@ mod adapters {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant, SystemTime};
 
+    use std::io::Write;
+    use std::sync::Mutex;
+
     use fuzzy_dedupe_platform::app_files::{AppFileError, AppFiles};
     use fuzzy_dedupe_platform::dirs::AppDirs;
+    use fuzzy_dedupe_platform::log_retention::{LogDate, log_file_name};
+    use fuzzy_dedupe_platform::log_writer::DailyLogWriter;
     use fuzzy_dedupe_platform::open::{
         Location, OpenError, OpenHandle, Opener, SystemOpener, check,
     };
@@ -398,6 +403,208 @@ mod adapters {
             .expect("a real directory below a trusted linked root");
         assert_eq!(listing(&real_root), ["sub"]);
         assert_eq!(listing(&real_root.join("sub")), before);
+    }
+
+    // ── Bounded read ──────────────────────────────────────────────────────
+
+    #[test]
+    fn bounded_read_returns_a_plain_file_and_tells_absent_apart() {
+        let (_root, dirs) = fixture_dirs("read");
+        let files = AppFiles::new(&dirs);
+        let target = dirs.config_dir().join("preferences.toml");
+        // Nothing exists yet, not even the configuration directory: the
+        // first start, which must read as absent rather than as an error.
+        assert!(files.read_bounded(&target, 64).expect("absent").is_none());
+
+        files
+            .write_atomic(&target, b"version = 1\n")
+            .expect("write");
+        assert_eq!(
+            files.read_bounded(&target, 64).expect("read"),
+            Some(b"version = 1\n".to_vec())
+        );
+        let missing = dirs.config_dir().join("missing.toml");
+        assert!(files.read_bounded(&missing, 64).expect("absent").is_none());
+        let err = files
+            .read_bounded(&dirs.config_dir().join("..").join("x"), 64)
+            .expect_err("outside");
+        assert!(matches!(err, AppFileError::OutsideAppDirs(_)), "{err:?}");
+    }
+
+    #[test]
+    fn bounded_read_enforces_the_size_cap() {
+        let (_root, dirs) = fixture_dirs("read-cap");
+        let files = AppFiles::new(&dirs);
+        let target = dirs.config_dir().join("preferences.toml");
+        files.write_atomic(&target, b"0123456789!").expect("write");
+        let err = files.read_bounded(&target, 10).expect_err("11 bytes > 10");
+        assert!(
+            matches!(err, AppFileError::TooLarge { ref path, limit: 10 } if *path == target),
+            "{err:?}"
+        );
+        assert_eq!(
+            files.read_bounded(&target, 11).expect("exactly at the cap"),
+            Some(b"0123456789!".to_vec())
+        );
+    }
+
+    #[test]
+    fn bounded_read_refuses_a_directory() {
+        // A FIFO or device cannot be created by test code (C-09) or
+        // committed to Git; a directory takes the same non-regular refusal.
+        let (_root, dirs) = fixture_dirs("read-dir");
+        let files = AppFiles::new(&dirs);
+        let target = dirs.config_dir().join("sub");
+        files.ensure_dir(&target).expect("fixture dir");
+        let err = files.read_bounded(&target, 64).expect_err("a directory");
+        assert!(
+            matches!(err, AppFileError::UnsafePath(ref p) if *p == target),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_read_refuses_a_symlinked_file_or_directory() {
+        let (dirs, files) = linked_config_files("linked-config/config");
+        let target = dirs.config_dir().join("preferences.toml");
+        assert_is_link(&target);
+        let err = files.read_bounded(&target, 1 << 20).expect_err("a link");
+        assert!(
+            matches!(err, AppFileError::UnsafePath(ref p) if *p == target),
+            "{err:?}"
+        );
+        // The decoy behind the `sub` link exists, so following the link
+        // would have found a file there.
+        let sub = dirs.config_dir().join("sub");
+        assert_is_link(&sub);
+        let err = files
+            .read_bounded(&sub.join("target.toml"), 1 << 20)
+            .expect_err("a linked directory");
+        assert!(
+            matches!(err, AppFileError::UnsafePath(ref p) if *p == sub),
+            "{err:?}"
+        );
+    }
+
+    // ── Daily log writer ──────────────────────────────────────────────────
+
+    fn date(y: i32, m: u8, d: u8) -> LogDate {
+        LogDate::new(y, m, d).expect("valid fixture date")
+    }
+
+    /// A clock the test moves by hand, shared with the writer it feeds.
+    fn manual_clock(start: LogDate) -> (Arc<Mutex<LogDate>>, impl FnMut() -> LogDate + Send) {
+        let now = Arc::new(Mutex::new(start));
+        let shared = Arc::clone(&now);
+        (now, move || *shared.lock().expect("clock"))
+    }
+
+    #[test]
+    fn log_writer_appends_across_two_opens() {
+        let (_root, dirs) = fixture_dirs("log-append");
+        let day = date(2026, 12, 6);
+        let mut first = DailyLogWriter::with_clock(&dirs, move || day);
+        first.write_all(b"one\n").expect("first write");
+        first.flush().expect("flush");
+        drop(first);
+        let mut second = DailyLogWriter::with_clock(&dirs, move || day);
+        second.write_all(b"two\n").expect("second write");
+
+        let name = log_file_name(day);
+        assert_eq!(name, "fuzzy-dedupe.2026-12-06.log");
+        assert_eq!(listing(dirs.log_dir()), std::slice::from_ref(&name));
+        assert_eq!(
+            std::fs::read(dirs.log_dir().join(name)).expect("read log"),
+            b"one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn log_writer_rotates_when_the_date_changes() {
+        let (_root, dirs) = fixture_dirs("log-rotate");
+        let (now, clock) = manual_clock(date(2026, 12, 31));
+        let mut writer = DailyLogWriter::with_clock(&dirs, clock);
+        writer.write_all(b"old year\n").expect("write");
+        *now.lock().expect("clock") = date(2027, 1, 1);
+        writer
+            .write_all(b"new year\n")
+            .expect("write after rollover");
+
+        let old = log_file_name(date(2026, 12, 31));
+        let new = log_file_name(date(2027, 1, 1));
+        assert_eq!(listing(dirs.log_dir()), [old.clone(), new.clone()]);
+        assert_eq!(
+            std::fs::read(dirs.log_dir().join(old)).expect("old"),
+            b"old year\n"
+        );
+        assert_eq!(
+            std::fs::read(dirs.log_dir().join(new)).expect("new"),
+            b"new year\n"
+        );
+    }
+
+    #[test]
+    fn log_writer_reports_a_refused_open_and_retries_later() {
+        let (_root, dirs) = fixture_dirs("log-retry");
+        let files = AppFiles::new(&dirs);
+        let blocked = date(2026, 12, 6);
+        // A directory at the day's name: not a regular file, so refused.
+        files
+            .ensure_dir(&dirs.log_dir().join(log_file_name(blocked)))
+            .expect("fixture dir");
+        let (now, clock) = manual_clock(blocked);
+        let mut writer = DailyLogWriter::with_clock(&dirs, clock);
+        writer.write_all(b"lost\n").expect_err("refused");
+        writer.open_today().expect_err("still refused on retry");
+
+        *now.lock().expect("clock") = date(2026, 12, 7);
+        writer.write_all(b"kept\n").expect("next day's file opens");
+        let next = dirs.log_dir().join(log_file_name(date(2026, 12, 7)));
+        assert_eq!(std::fs::read(next).expect("read log"), b"kept\n");
+    }
+
+    /// Writer over a committed state base, dated 2026-01-01, the date the
+    /// fixtures' log names carry.
+    fn linked_log_writer(base: &str) -> (AppDirs, DailyLogWriter) {
+        let state = fixture(base);
+        let dirs = AppDirs::resolve(
+            move |name| (name == "XDG_STATE_HOME").then(|| state.clone().into_os_string()),
+            Path::new(HOME),
+        );
+        let writer = DailyLogWriter::with_clock(&dirs, || date(2026, 1, 1));
+        (dirs, writer)
+    }
+
+    #[test]
+    fn log_writer_never_writes_through_a_link_at_the_days_name() {
+        let (dirs, mut writer) = linked_log_writer("linked-entry/state");
+        let entry = dirs.log_dir().join(log_file_name(date(2026, 1, 1)));
+        assert_is_link(&entry);
+        let decoy = fixture("linked-entry/decoy-file.log");
+        let before = std::fs::read(&decoy).expect("read decoy");
+
+        let err = writer.write_all(b"leak\n").expect_err("a link is refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        writer.write_all(b"leak\n").expect_err("and on every retry");
+        assert_eq!(std::fs::read(&decoy).expect("read decoy"), before);
+        assert_is_link(&entry);
+        assert_eq!(listing(dirs.log_dir()), [log_file_name(date(2026, 1, 1))]);
+    }
+
+    #[test]
+    fn log_writer_refuses_a_symlinked_log_directory() {
+        let (dirs, mut writer) = linked_log_writer("linked-logs/state");
+        assert_is_link(dirs.log_dir());
+        let decoy_dir = fixture("linked-logs/decoy-logs");
+        let decoy = decoy_dir.join(log_file_name(date(2026, 1, 1)));
+        let before = std::fs::read(&decoy).expect("read decoy");
+
+        writer
+            .write_all(b"leak\n")
+            .expect_err("a linked log dir is refused");
+        assert_eq!(std::fs::read(&decoy).expect("read decoy"), before);
+        assert_eq!(listing(&decoy_dir), [log_file_name(date(2026, 1, 1))]);
+        assert_is_link(dirs.log_dir());
     }
 
     // ── Open location ─────────────────────────────────────────────────────
