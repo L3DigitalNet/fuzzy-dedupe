@@ -7,7 +7,7 @@
 //!
 //! Callers are the preferences store (`preferences.toml`, DR-009) and the
 //! daily log writer ([`crate::log_writer`]), which appends to the day's log
-//! file through [`AppFiles::open_append`]. Reading is not a C-09 route, but
+//! file through `AppFiles::open_append`. Reading is not a C-09 route, but
 //! [`AppFiles::read_bounded`] applies the same confinement to reads of the
 //! app's own files: `std::fs::read` follows a link at the name, blocks on a
 //! FIFO and reads a device such as `/dev/zero` until memory runs out.

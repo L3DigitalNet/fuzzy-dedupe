@@ -15,7 +15,7 @@
 //! link or writes into a hard-linked file planted at that predictable name,
 //! and creates the log directory with `create_dir_all`, which follows a
 //! link below the app root. Every open here goes through
-//! [`AppFiles::open_append`] instead, under the app-owned writer's "trust
+//! `AppFiles::open_append` instead, under the app-owned writer's "trust
 //! the root, no links below" policy: the log directory and the day's file
 //! are checked without following links, an existing file must be a plain
 //! regular file with one hard link, and an absent one is created

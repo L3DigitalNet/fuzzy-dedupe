@@ -110,7 +110,7 @@ pub const FILE_NAME: &str = "preferences.toml";
 /// without opening them.
 pub const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
-/// The most characters a [`FileText`] field puts in a log line.
+/// The most characters a `FileText` field puts in a log line.
 ///
 /// Every legitimate value it carries is a short key or keyword (the longest,
 /// `exact_and_fuzzy`, is 15 characters), and 120 still keeps the first line

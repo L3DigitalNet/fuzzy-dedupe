@@ -27,7 +27,7 @@
 //! answered [`OpenError::Busy`] at once.
 //!
 //! The C-09 guard bars spawning a process in tests, so the unit tests run
-//! the launch worker and the reaper over a stand-in child ([`Reap`]) and an
+//! the launch worker and the reaper over a stand-in child (`Reap`) and an
 //! injected launch. Untested residue: `Reap` for a real
 //! `std::process::Child` and `xdg-open` itself.
 //!
