@@ -254,8 +254,11 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 /// A logical size in binary units with one truncated decimal: "12.8 KiB".
 /// Truncation, so three targets that each read 12.8, 12.8 and 22.4 KiB also
-/// total "48.0 KiB" as the frame shows.
-fn size_label(bytes: u64) -> String {
+/// total "48.0 KiB" as the frame shows. Deliberately not the shared
+/// `projections::size_label`, which rounds to nearest and would break that
+/// sum. The unit is chosen before truncating, so below TiB the value stays
+/// under 1024.0 (1,048,575 bytes reads "1023.9 KiB").
+fn truncated_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -448,7 +451,7 @@ impl View<'_> {
                 ui,
                 format!(
                     "Destination: system Trash · {} logical size",
-                    size_label(bytes)
+                    truncated_size(bytes)
                 ),
             );
             self.supporting(ui, NO_PERMANENT_DELETE);
@@ -869,7 +872,7 @@ impl View<'_> {
             ui,
             at(4),
             [self.text(
-                size_label(item.size_bytes),
+                truncated_size(item.size_bytes),
                 CompactStyle::Table,
                 Token::Muted,
             )],
@@ -1288,8 +1291,32 @@ mod tests {
     use fuzzy_dedupe_domain::{FileId, PlanItem, PlanItemStatus, PlanRevision};
     use fuzzy_dedupe_engine::cleanup_sim::RunReport;
 
-    use super::{Draft, merged_rows, newest_per_key, progress_fraction, rows_for_pass};
+    use super::{
+        Draft, merged_rows, newest_per_key, progress_fraction, rows_for_pass, truncated_size,
+    };
     use crate::presentation::state::{CleanupPhase, OperationState};
+
+    #[test]
+    fn truncated_size_truncates_and_never_reads_1024_of_a_unit_below_tib() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = KIB * 1024;
+        const GIB: u64 = MIB * 1024;
+        const TIB: u64 = GIB * 1024;
+        let cases = [
+            (1023, "1023 B"),
+            (KIB, "1.0 KiB"),
+            (13_107, "12.7 KiB"),
+            (13_108, "12.8 KiB"),
+            // The rounding formatter reads these as 1.0 of the next unit.
+            (MIB - 1, "1023.9 KiB"),
+            (GIB - 1, "1023.9 MiB"),
+            (TIB - 1, "1023.9 GiB"),
+            (TIB, "1.0 TiB"),
+        ];
+        for (bytes, label) in cases {
+            assert_eq!(truncated_size(bytes), label, "{bytes} bytes");
+        }
+    }
 
     fn item(target: u64, status: PlanItemStatus) -> PlanItem {
         PlanItem {

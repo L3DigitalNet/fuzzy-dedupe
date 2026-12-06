@@ -858,7 +858,7 @@ mod presentation_hub {
                 "the popup states the count: {summary}"
             );
             assert!(
-                summary.ends_with(&queue_identical::binary_size(expected.bytes)),
+                summary.ends_with(&projections::size_label(expected.bytes)),
                 "the popup states the size: {summary}"
             );
             let button = format!("Queue {}", files(expected.files));

@@ -807,8 +807,7 @@ pub fn queue_box(member: &Member, view: &MemberView, queue: &QueueState) -> Queu
 /// decimal of KiB, MiB, GiB or TiB, rounded to nearest. Never "1024.0" of a
 /// unit below TiB: a value that rounds up to it reads as 1.0 of the next.
 ///
-/// Same rule as Queue identical copies' `binary_size`
-/// (`ui/dialogs/queue_identical.rs`); a change to one belongs in both.
+/// The only rounded size formatter: Queue identical copies' summary uses it too.
 #[must_use]
 pub fn size_label(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
