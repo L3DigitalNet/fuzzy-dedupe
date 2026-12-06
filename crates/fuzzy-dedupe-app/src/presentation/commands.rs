@@ -101,6 +101,40 @@ pub enum UiIntent {
     Quit,
 }
 
+impl UiIntent {
+    /// The variant's name and nothing of its payload, for logs.
+    ///
+    /// NFR-009: logs never contain document text, and
+    /// [`UiIntent::CopyText`] holds copied document lines. Rejected: logging
+    /// the intent with `?intent`, whose derived `Debug` prints every
+    /// payload, including any text-bearing variant added later.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::OpenDialog { .. } => "OpenDialog",
+            Self::ToggleMenu { .. } => "ToggleMenu",
+            Self::CloseOverlay => "CloseOverlay",
+            Self::SwitchWorkspace(_) => "SwitchWorkspace",
+            Self::OpenCompare { .. } => "OpenCompare",
+            Self::SetTheme(_) => "SetTheme",
+            Self::ZoomIn => "ZoomIn",
+            Self::ZoomOut => "ZoomOut",
+            Self::ZoomReset => "ZoomReset",
+            Self::SetSavedRules(_) => "SetSavedRules",
+            Self::SetScanSetup(_) => "SetScanSetup",
+            Self::PickFolders(_) => "PickFolders",
+            Self::OpenLogFolder => "OpenLogFolder",
+            Self::OpenContainingFolder(_) => "OpenContainingFolder",
+            Self::OpenWebAddress(_) => "OpenWebAddress",
+            Self::CopyPath(_) => "CopyPath",
+            Self::CopyText(_) => "CopyText",
+            Self::Review { .. } => "Review",
+            Self::Submit(_) => "Submit",
+            Self::Quit => "Quit",
+        }
+    }
+}
+
 /// The UI's intents for one frame, drained by `app.rs` after the UI pass.
 ///
 /// Bounded: a view that pushes in a loop cannot grow it without limit. An
@@ -119,7 +153,10 @@ impl IntentQueue {
         if self.items.len() < Self::CAPACITY {
             self.items.push(intent);
         } else {
-            tracing::warn!(?intent, "intent queue full; dropping an intent");
+            tracing::warn!(
+                intent = intent.name(),
+                "intent queue full; dropping an intent"
+            );
         }
     }
 
@@ -757,3 +794,56 @@ pub const SHORTCUT_TABLE: &[ShortcutRow] = &[
         "Default action, never destructive",
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use super::{IntentQueue, UiIntent};
+
+    /// A log sink shared between the subscriber and the assertion.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// NFR-009: a dropped `CopyText` is logged by name, never with the
+    /// copied document text it carries.
+    #[test]
+    fn a_dropped_copy_text_intent_logs_no_document_text() {
+        const CANARY: &str = "canary document line 5c1e9b";
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut queue = IntentQueue::default();
+            for _ in 0..IntentQueue::CAPACITY {
+                queue.push(UiIntent::ZoomIn);
+            }
+            queue.push(UiIntent::CopyText(CANARY.to_owned()));
+        });
+        let text = String::from_utf8(log.0.lock().expect("log lock").clone()).expect("UTF-8");
+        // Positive control: the overflow warning was written, so the
+        // absence below is not a blind search.
+        assert!(text.contains("intent queue full"), "{text}");
+        assert!(text.contains("CopyText"), "{text}");
+        assert!(!text.contains(CANARY), "document text logged: {text}");
+    }
+}
