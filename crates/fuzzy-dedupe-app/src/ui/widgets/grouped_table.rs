@@ -1267,8 +1267,9 @@ impl Delegate<'_> {
                 // role (frames `13:648`, `29:2214`, `37:2466`, `44:3954`):
                 // it mirrors the owner's gate that Review unique text
                 // applies only when Unique > 0. Read from the numeric
-                // count, not the label, so the colour and `unique_label`'s
-                // "—" for None or zero cannot drift apart.
+                // count, not the label, so the colour cannot drift from
+                // `unique_label`, whose "—" (zero, or the reference row)
+                // and empty cell (a count not known) both paint muted.
                 let token = if view.unique.is_some_and(|n| n > 0) {
                     Token::Amber
                 } else {

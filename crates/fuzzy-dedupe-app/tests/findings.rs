@@ -586,8 +586,11 @@ mod findings {
                 }
                 Some(Measurement::Containment { .. }) => format!("Contains {name}"),
             };
+            // A count not known draws an empty cell, never the "—" that
+            // means no unique lines.
             let unique = match link.unique_lines {
-                None | Some(0) => "—".to_owned(),
+                None => String::new(),
+                Some(0) => "—".to_owned(),
                 Some(1) => "1 line".to_owned(),
                 Some(n) => format!("{} lines", projections::thousands(n)),
             };

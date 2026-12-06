@@ -694,12 +694,19 @@ pub fn percent(permille: u16) -> String {
 }
 
 /// The Unique cell: "4 lines", "1 line", or "—" when there are none.
+/// "—" also fills the reference row, as the captured frames show. A member
+/// row whose count against its counterpart is not known is empty, as the
+/// Match cell is for a counterpart with no direct score.
 #[must_use]
 pub fn unique_label(view: &MemberView) -> String {
-    match view.unique {
-        None | Some(0) => "—".to_owned(),
-        Some(1) => "1 line".to_owned(),
-        Some(n) => format!("{} lines", thousands(n)),
+    // "—" asserts that deleting the file loses no line (§11.4), so an
+    // unknown count must never share it: the row would claim a safety the
+    // engine has not checked, beside a Decision cell that says Review first.
+    match (view.counterpart, view.unique) {
+        (Some(_), None) => String::new(),
+        (None, _) | (_, Some(0)) => "—".to_owned(),
+        (_, Some(1)) => "1 line".to_owned(),
+        (_, Some(n)) => format!("{} lines", thousands(n)),
     }
 }
 
@@ -719,13 +726,23 @@ pub fn compare_item_label(group: &Group, view: &MemberView) -> String {
     }
 }
 
-/// Whether queueing the row first needs Review unique text, by the owner
-/// rule (2026-11-23): not byte-identical to its counterpart and a Unique
-/// count above 0.
+/// Whether queueing the member row first needs Review unique text, by the
+/// owner rule (2026-11-23): not byte-identical to its counterpart and a
+/// Unique count that is not known to be 0. It must agree with the engine's
+/// `needs_review` (`fuzzy-dedupe-engine/src/review/policy.rs`), which
+/// decides the same thing for the rows a review outcome has reported.
+///
+/// An unknown count needs review, and so does a counterpart with no direct
+/// measurement: neither proves the file loses nothing. Requiring a known
+/// count above 0 instead would show Unreviewed for a Compare-chosen
+/// counterpart the engine holds as Review first. Rows with
+/// a measurement and a known count, every scan-time row, read the same
+/// under both forms.
 fn needs_review(view: &MemberView) -> bool {
-    view.measurement
-        .is_some_and(|m| m.relation() != RelationKind::SameBytes)
-        && view.unique.is_some_and(|n| n > 0)
+    let same_bytes = view
+        .measurement
+        .is_some_and(|m| m.relation() == RelationKind::SameBytes);
+    view.counterpart.is_some() && !same_bytes && view.unique != Some(0)
 }
 
 /// A member row's Decision cell, with the precedence Reference, Queued,
