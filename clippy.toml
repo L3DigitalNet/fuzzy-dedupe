@@ -20,8 +20,14 @@
 # Added beyond the C-09 minimum (T3 executor discretion; round-2 review):
 # std::os::unix::fs::symlink, std::fs::DirBuilder::create,
 # std::fs::File::set_permissions, std::fs::File::set_len,
-# std::fs::File::set_times, std::fs::File::set_modified and
-# std::fs::File::options. The Windows std::os::windows::fs::symlink_file and
+# std::fs::File::set_times, std::fs::File::set_modified,
+# std::fs::File::options, the ownership changes std::os::unix::fs::chown,
+# fchown and lchown, and std::os::unix::fs::chroot. Also added, though
+# unstable in Rust 1.96 and so unreachable from this stable-only workspace:
+# std::fs::set_times, set_times_nofollow and set_permissions_nofollow,
+# std::fs::File::create_buffered and std::os::unix::fs::mkfifo; listing them
+# now means stabilization cannot open a route without a guard change.
+# The Windows std::os::windows::fs::symlink_file and
 # symlink_dir are deliberately absent: they do not resolve on the Linux host,
 # Clippy warns about an unresolvable entry and `-D warnings` would fail, so
 # the textual guard alone rejects them.
@@ -56,6 +62,15 @@ disallowed-methods = [
   { path = "std::fs::File::set_times", reason = "MS-1 never changes file timestamps (C-09 addition)" },
   { path = "std::fs::File::set_modified", reason = "MS-1 never changes file timestamps (C-09 addition)" },
   { path = "std::fs::File::options", reason = "File::options builds an OpenOptions; use File::open to read, or the app-owned writer (C-09 addition)" },
+  { path = "std::os::unix::fs::chown", reason = "MS-1 never changes file ownership (C-09 addition)" },
+  { path = "std::os::unix::fs::fchown", reason = "MS-1 never changes file ownership (C-09 addition)" },
+  { path = "std::os::unix::fs::lchown", reason = "MS-1 never changes file ownership (C-09 addition)" },
+  { path = "std::os::unix::fs::chroot", reason = "MS-1 never changes the process root directory (C-09 addition)" },
+  { path = "std::fs::set_times", reason = "MS-1 never changes file timestamps (C-09 addition)" },
+  { path = "std::fs::set_times_nofollow", reason = "MS-1 never changes file timestamps (C-09 addition)" },
+  { path = "std::fs::set_permissions_nofollow", reason = "MS-1 never changes file permissions (C-09 addition)" },
+  { path = "std::fs::File::create_buffered", reason = "files are created only by the app-owned writer (C-09 addition)" },
+  { path = "std::os::unix::fs::mkfifo", reason = "MS-1 creates no FIFOs (C-09 addition)" },
 ]
 
 disallowed-types = [

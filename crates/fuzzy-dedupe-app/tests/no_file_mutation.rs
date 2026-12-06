@@ -34,7 +34,8 @@
 //!   out-of-line module, or, under src/, a `cfg_attr` that conditionally
 //!   sets `cfg` or `path`;
 //! - a file under `crates/*/tests/` names a delete, rename, link,
-//!   permission, length, timestamp or process item, uses a filesystem copy
+//!   permission, length, timestamp, ownership, `chroot`, FIFO or process
+//!   item, uses a filesystem copy
 //!   form (`fs::copy`, `copy` imported from an `fs` module), or carries a
 //!   `disallowed_methods` `expect` whose item body never names
 //!   `CARGO_TARGET_TMPDIR`;
@@ -189,11 +190,17 @@ const MIN_DISALLOWED_TYPES: &[&str] = &["std::process::Command"];
 
 // Entries the guard adds beyond the C-09 minimum (T3 executor discretion;
 // C-09 allows additions, never removals): further routes that create links,
-// directories or files, or change a file's permissions, length or
-// timestamps. Required in `clippy.toml` like the minimum. The Windows
-// `symlink_file` and `symlink_dir` are absent: they do not resolve on the
-// Linux host, Clippy warns about an unresolvable entry and `-D warnings`
-// would fail, so they are textual-only (`FS_IMPORTABLE`).
+// directories, files or FIFOs, change a file's permissions, length,
+// timestamps or ownership, or change the process's root directory. Required
+// in `clippy.toml` like the minimum. The Windows `symlink_file` and
+// `symlink_dir` are absent: they do not resolve on the Linux host, Clippy
+// warns about an unresolvable entry and `-D warnings` would fail, so they are
+// textual-only (`FS_IMPORTABLE`).
+//
+// The entries from `std::fs::set_times` on are unstable in Rust 1.96 (each
+// needs a `#![feature]` a stable toolchain refuses), so no workspace code can
+// reach them today; they are listed so that stabilization cannot open a new
+// route silently. Clippy resolves unstable items, so they cost no warning.
 const EXTRA_DISALLOWED_METHODS: &[&str] = &[
     "std::os::unix::fs::symlink",
     "std::fs::DirBuilder::create",
@@ -202,6 +209,15 @@ const EXTRA_DISALLOWED_METHODS: &[&str] = &[
     "std::fs::File::set_times",
     "std::fs::File::set_modified",
     "std::fs::File::options",
+    "std::os::unix::fs::chown",
+    "std::os::unix::fs::fchown",
+    "std::os::unix::fs::lchown",
+    "std::os::unix::fs::chroot",
+    "std::fs::set_times",
+    "std::fs::set_times_nofollow",
+    "std::fs::set_permissions_nofollow",
+    "std::fs::File::create_buffered",
+    "std::os::unix::fs::mkfifo",
 ];
 
 // Items of any `fs` module (`std::fs`, `std::os::unix::fs`,
@@ -228,6 +244,14 @@ const FS_IMPORTABLE: &[&str] = &[
     "symlink",
     "symlink_file",
     "symlink_dir",
+    "chown",
+    "fchown",
+    "lchown",
+    "chroot",
+    "mkfifo",
+    "set_times",
+    "set_times_nofollow",
+    "set_permissions_nofollow",
 ];
 const PROCESS_IMPORTABLE: &[&str] = &["Command"];
 
@@ -236,6 +260,7 @@ const PROCESS_IMPORTABLE: &[&str] = &["Command"];
 const QUALIFIED_PAIRS: &[(&str, &str, &str)] = &[
     ("File", "create", "create"),
     ("File", "create_new", "create_new"),
+    ("File", "create_buffered", "create_buffered"),
     ("File", "options", "OpenOptions"),
     ("File", "set_permissions", "set_permissions"),
     ("File", "set_len", "set_len"),
@@ -274,9 +299,9 @@ const RUST_KEYWORDS: &[&str] = &[
 ];
 
 // Names that may not appear as identifiers in `crates/*/tests/**`: the
-// delete, rename, link, permission, length, timestamp and process entries.
-// Integration tests may build fixtures with the write and create entries
-// only (C-09). `copy` is absent: as a bare name it also means `std::io::copy`
+// delete, rename, link, permission, length, timestamp, ownership, root,
+// FIFO and process entries. Integration tests may build fixtures with the
+// write and create entries only (C-09), so `create_buffered` is absent. `copy` is absent: as a bare name it also means `std::io::copy`
 // or a local, so test files reject only its filesystem forms
 // (`test_copy_findings`).
 const TEST_FILE_BANNED: &[&str] = &[
@@ -293,6 +318,13 @@ const TEST_FILE_BANNED: &[&str] = &[
     "hard_link",
     "soft_link",
     "set_permissions",
+    "set_permissions_nofollow",
+    "set_times_nofollow",
+    "chown",
+    "fchown",
+    "lchown",
+    "chroot",
+    "mkfifo",
     "Command",
 ];
 
@@ -3142,6 +3174,49 @@ fn h(p: &std::path::Path) -> std::io::Result<String> { let _ = File::open(p)?; f
                 "{src}: {found:#?}"
             );
         }
+    }
+
+    // Pins the ownership, `chroot` and FIFO routes, and the unstable ones
+    // listed ahead of stabilization, in every form a source file or test
+    // file can reach them: qualified, module-qualified and imported.
+    #[test]
+    fn flags_ownership_and_remaining_fs_mutation_routes() {
+        for name in [
+            "chown",
+            "fchown",
+            "lchown",
+            "chroot",
+            "mkfifo",
+            "set_times",
+            "set_times_nofollow",
+            "set_permissions_nofollow",
+        ] {
+            assert!(FS_IMPORTABLE.contains(&name), "{name}");
+            let module = if name.contains("set_") {
+                "std::fs"
+            } else {
+                "std::os::unix::fs"
+            };
+            assert!(
+                EXTRA_DISALLOWED_METHODS.contains(&format!("{module}::{name}").as_str()),
+                "{module}::{name} is not required in clippy.toml"
+            );
+            let qualified = format!("fn f() {{ let _ = {module}::{name}(\"x\", None, None); }}");
+            assert_flags(&scan_rust(APP_MAIN, &qualified), RULE_QUALIFIED);
+            let short = format!("use {module};\nfn f() {{ let _ = fs::{name}(\"x\"); }}");
+            assert_flags(&scan_rust(APP_MAIN, &short), RULE_QUALIFIED);
+            let imported = format!("use {module}::{name};\nfn f() {{ let _ = {name}(\"x\"); }}");
+            assert_flags(&scan_rust(APP_MAIN, &imported), RULE_USE_TREE);
+            let test = format!("#[test]\nfn t() {{ {module}::{name}(\"x\").ok(); }}");
+            assert_flags(&scan_rust(TEST_FILE, &test), RULE_TEST_NAME);
+        }
+        // No allowlisted file may change ownership either: its `expect`
+        // covers only the names C-09 grants it.
+        let src = "#[expect(clippy::disallowed_methods, reason = \"x\")]\npub fn f(h: &std::fs::File) { let _ = std::os::unix::fs::fchown(h, Some(0), None); }";
+        assert_flags(&scan_rust(APP_FILES, src), RULE_QUALIFIED);
+        let buffered = "fn f() { let _ = std::fs::File::create_buffered(\"x\"); }";
+        assert_flags(&scan_rust(APP_MAIN, buffered), RULE_QUALIFIED);
+        assert!(EXTRA_DISALLOWED_METHODS.contains(&"std::fs::File::create_buffered"));
     }
 
     #[test]
