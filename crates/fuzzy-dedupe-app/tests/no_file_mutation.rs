@@ -48,6 +48,11 @@
 //!   string with an escape or as a multi-line string;
 //! - a manifest lowers either lint, or a group containing them, in any TOML
 //!   spelling, or uses an escape or multi-line string in a lint table;
+//! - a manifest names a target or build-script path (`[lib] path`, the
+//!   `path` of a `[[bin]]`, `[[test]]`, `[[example]]` or `[[bench]]`,
+//!   `[package] build`) that is not a `.rs` file under its own crate's
+//!   `src/`, or, for a `[[test]]` only, `tests/`, or spells one with an
+//!   escape or multi-line string;
 //! - a manifest or `Cargo.lock` names a package containing `trash`;
 //! - a `REUSE.toml` annotation glob matches `clippy.toml`;
 //! - scoped source nests brackets deeper than `MAX_SCAN_NESTING`, has a
@@ -91,7 +96,9 @@
 //! - `CARGO_TARGET_TMPDIR` proves a test item names its fixture directory,
 //!   not that every write lands inside it; destination tracking is out of
 //!   scope.
-//! - `build.rs`, `examples/` and `benches/` are outside C-09's named scope.
+//! - Auto-discovered targets no manifest key names, the crate-root
+//!   `build.rs` (or `build = true`), `examples/` and `benches/`, are outside
+//!   C-09's named scope; a manifest key pointing any target elsewhere is not.
 //! - A crate-local module named `fs` or `process` is treated as the std one,
 //!   a deliberate false positive.
 //! - Macro expansion is not resolved: a macro that assembles a declaration
@@ -148,6 +155,7 @@ const RULE_EXPECT_REASON: &str = "expect-reason";
 const RULE_CLIPPY_ENTRY: &str = "clippy-toml-entry";
 const RULE_CLIPPY_FILE: &str = "clippy-config-file";
 const RULE_MANIFEST_LINT: &str = "manifest-lowers-lint";
+const RULE_MANIFEST_TARGET: &str = "manifest-target-path";
 const RULE_TRASH: &str = "trash-package";
 const RULE_REUSE: &str = "reuse-annotation";
 const RULE_MACRO: &str = "macro-in-allowlisted-file";
@@ -1807,12 +1815,16 @@ struct TomlValue {
     // False when the statement that produced this value, or its table
     // header, used a backslash escape or a multi-line string.
     plain: bool,
+    // True when the value was a quoted string, so a raw `true` and a
+    // `"true"` (a build script file of that name) stay distinguishable.
+    string: bool,
 }
 
 /// A recursive-descent reader for the TOML the guard checks. It handles
 /// basic, literal and multi-line strings, quoted and dotted keys, inline
 /// tables, nested arrays, comments, tables and arrays of tables. Scalars
-/// other than strings are kept as raw text. It is not a validator: it
+/// other than strings are kept as raw text and marked as not strings; an
+/// escape is not decoded, its next character is kept literally. It is not a validator: it
 /// accepts some invalid TOML, which Cargo or reuse would reject anyway, and
 /// returns an error only where it cannot continue.
 struct TomlReader {
@@ -1942,6 +1954,7 @@ impl TomlReader {
                     value,
                     line,
                     plain: true,
+                    string: true,
                 });
             }
             '[' => {
@@ -2005,6 +2018,7 @@ impl TomlReader {
                     value,
                     line,
                     plain: true,
+                    string: false,
                 });
             }
         }
@@ -2048,6 +2062,7 @@ impl TomlReader {
                     value: String::new(),
                     line,
                     plain: true,
+                    string: false,
                 });
                 table_taint = self.taint;
             } else {
@@ -2205,12 +2220,103 @@ fn lowers_lint(p: &[String], value: &str) -> bool {
         && matches!(norm(value).as_str(), "allow" | "expect")
 }
 
+/// The target a flattened manifest key gives a source path for, and whether
+/// that target may live under `tests/`: `[lib] path`, the `path` of a
+/// `[[bin]]`, `[[test]]`, `[[example]]` or `[[bench]]` entry, and
+/// `[package] build` (one script, or an array of them).
+fn target_path_key(p: &[String]) -> Option<(&'static str, bool)> {
+    let entry = |n: &String| n.starts_with('[');
+    match p {
+        [lib, key] if lib == "lib" && key == "path" => Some(("lib", false)),
+        [kind, n, key] if entry(n) && key == "path" => match kind.as_str() {
+            "bin" => Some(("bin", false)),
+            "test" => Some(("test", true)),
+            "example" => Some(("example", false)),
+            "bench" => Some(("bench", false)),
+            _ => None,
+        },
+        [package, build] if package == "package" && build == "build" => Some(("build", false)),
+        [package, build, n] if package == "package" && build == "build" && entry(n) => {
+            Some(("build", false))
+        }
+        _ => None,
+    }
+}
+
+/// Why the target path `value` in the manifest at `manifest` escapes the
+/// scan, or `None` when it names a `.rs` file the scan reads under rules
+/// that fit the target.
+///
+/// Refusal, not scanning: the scan's unit is the fixed tree set
+/// `crates/*/src` and `crates/*/tests`, whose boundaries the symlink and
+/// member checks pin; following a manifest path would admit files outside
+/// those checks (another crate, the repository root, a symlinked directory
+/// the walk never classified) and would need its own module-tree root.
+/// Refusing keeps that set the whole truth, fails closed, and costs nothing
+/// a real target needs, since every target can live under `src/`.
+///
+/// Only `[[test]]` may name `tests/`: the scan holds `tests/` to the weaker
+/// integration-test rules (write and create allowed), so a library, binary,
+/// example, bench or build script placed there would ship under them.
+/// `..` is refused rather than resolved, so the lexical path can never leave
+/// the manifest's directory, and a manifest below a crate's root
+/// (`crates/x/sub/Cargo.toml`) or the root manifest has no scanned tree at
+/// all, so every target path it names is refused.
+fn target_path_escape(manifest: &str, value: &str, tests_ok: bool) -> Option<&'static str> {
+    let dir = manifest.strip_suffix("Cargo.toml").unwrap_or_default();
+    if value.starts_with('/') || value.contains('\\') {
+        return Some("is absolute or uses a `\\` separator");
+    }
+    let mut segs = Vec::new();
+    for seg in value.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return Some("climbs with `..`"),
+            s => segs.push(s),
+        }
+    }
+    let joined = format!("{dir}{}", segs.join("/"));
+    if !is_scanned_rust(&joined) {
+        return Some("is not a `.rs` file under this crate's src/ or tests/");
+    }
+    if !tests_ok && file_kind(&joined) == Some(FileKind::Test) {
+        return Some("is under tests/, which the scan holds only to the test-file rules");
+    }
+    None
+}
+
 fn check_manifest(path: &str, content: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     for v in parse_or_report(path, content, &mut out) {
         let p: Vec<String> = v.path.iter().map(|s| norm(s)).collect();
         if !v.plain && p.iter().any(|s| s == "lints") {
             out.push(finding(path, v.line, RULE_TOML_ESCAPE, format!("`{}`: unsupported escape or multi-line string in a lint table; spell it plainly", v.path.join("."))));
+        }
+        // A non-string `build` is the boolean that switches the crate-root
+        // `build.rs` on or off; that auto-discovered script is declared
+        // residue in the header, not a manifest-named path.
+        if let Some((target, tests_ok)) = target_path_key(&p)
+            && v.string
+        {
+            // The reader keeps an escape's next character undecoded, so an
+            // escaped path is not the path Cargo reads (fail closed).
+            let why = if v.plain {
+                target_path_escape(path, &v.value, tests_ok)
+            } else {
+                Some("uses an escape or multi-line string the guard does not decode")
+            };
+            if let Some(why) = why {
+                out.push(finding(
+                    path,
+                    v.line,
+                    RULE_MANIFEST_TARGET,
+                    format!(
+                        "{target} target path `{}` = `{}` {why}; the scan reads only crates/*/src and crates/*/tests",
+                        v.path.join("."),
+                        v.value
+                    ),
+                ));
+            }
         }
         if lowers_lint(&p, &v.value) {
             out.push(finding(
@@ -2928,6 +3034,48 @@ fn h(p: &std::path::Path) -> std::io::Result<String> { let _ = File::open(p)?; f
         }
         let fine = "[package]\nname = \"x\"\n# no trash crate here\n[dependencies]\nfuzzy-dedupe-domain = { path = \"../d\" }\n";
         assert_clean(&check_manifest("crates/x/Cargo.toml", fine));
+    }
+
+    #[test]
+    fn flags_manifest_target_path_outside_scanned_source() {
+        const CRATE: &str = "crates/x/Cargo.toml";
+        for (path, toml) in [
+            // Outside the crate, and absolute.
+            (CRATE, "[lib]\npath = \"../y/src/lib.rs\"\n"),
+            (CRATE, "[lib]\npath = \"src/../../y/src/lib.rs\"\n"),
+            (CRATE, "lib = { path = \"/tmp/lib.rs\" }\n"),
+            // Unscanned directories of the crate itself.
+            (CRATE, "[[bin]]\nname = \"x\"\npath = \"tools/main.rs\"\n"),
+            (CRATE, "bin = [{ name = \"x\", path = \"gen/x.rs\" }]\n"),
+            (
+                CRATE,
+                "[[example]]\nname = \"e\"\npath = \"examples/e.rs\"\n",
+            ),
+            (CRATE, "[[bench]]\nname = \"b\"\npath = \"benches/b.rs\"\n"),
+            (CRATE, "[[test]]\nname = \"t\"\npath = \"fixtures/t.rs\"\n"),
+            // Scanned trees, but not as Rust or not under the target's rules:
+            // shipped code under tests/ would get the test-file allowances.
+            (CRATE, "[lib]\npath = \"src/lib.txt\"\n"),
+            (CRATE, "[[bin]]\nname = \"x\"\npath = \"tests/main.rs\"\n"),
+            // Build scripts, including an array and a script named `true`.
+            (CRATE, "[package]\nname = \"x\"\nbuild = \"build.rs\"\n"),
+            (CRATE, "[package]\nbuild = [\"build.rs\", \"src/b.rs\"]\n"),
+            (CRATE, "package.build = \"true\"\n"),
+            // An escape the reader does not decode.
+            (CRATE, "[lib]\npath = \"src/lib\\u002ers\"\n"),
+            // Manifests with no scanned tree of their own.
+            ("Cargo.toml", "[lib]\npath = \"src/lib.rs\"\n"),
+            ("crates/x/sub/Cargo.toml", "[lib]\npath = \"src/lib.rs\"\n"),
+        ] {
+            let found = check_manifest(path, toml);
+            assert!(
+                found.iter().any(|f| f.rule == RULE_MANIFEST_TARGET),
+                "{path}: {toml}: {found:#?}"
+            );
+        }
+        let fine = "[package]\nname = \"x\"\nbuild = false\n[lib]\npath = \"src/lib.rs\"\n[[bin]]\nname = \"x\"\npath = \"./src/bin/x.rs\"\n[[test]]\nname = \"t\"\npath = \"tests/t.rs\"\n[[example]]\nname = \"e\"\npath = \"src/e.rs\"\n[dependencies]\nd = { path = \"../d\" }\n";
+        assert_clean(&check_manifest(CRATE, fine));
+        assert_clean(&check_manifest(CRATE, "[package]\nbuild = true\n"));
     }
 
     #[test]
