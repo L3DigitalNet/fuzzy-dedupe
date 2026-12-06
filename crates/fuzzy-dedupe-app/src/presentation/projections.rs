@@ -224,10 +224,11 @@ pub struct VisibleRow {
 }
 
 /// The relationship filter counts (spec §10.1 Category counts): a group
-/// counts under every relation type its member rows contain, so a Mixed
-/// group adds to several. Counts follow the search, not the type filter
-/// (frame `30:2370` shows "All 0 · Same bytes 0 …" for a search without
-/// matches).
+/// counts under every relation type its search-matching member rows
+/// contain, so a Mixed group adds to several, and each count equals the
+/// groups shown with that type selected. Counts follow the search, not the
+/// type filter (frame `30:2370` shows "All 0 · Same bytes 0 …" for a
+/// search without matches).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FilterCounts {
     pub all: usize,
@@ -462,8 +463,15 @@ pub fn findings_projection(
             continue;
         }
         counts.all += 1;
-        for kind in &p.kinds {
-            counts.by_kind[kind_index(*kind)] += 1;
+        // Per member, under the search: a chip's count is the number of
+        // groups the table shows with that chip selected, which needs a
+        // member that both matches the search and has that relation (the
+        // `passes` rule below). Rejected: the group's whole `p.kinds`, which
+        // counted a kind held only by members the search hides.
+        for kind in RELATION_KINDS {
+            if (0..group.members.len()).any(|i| search_hit[i] && p.relation[i] == Some(kind)) {
+                counts.by_kind[kind_index(kind)] += 1;
+            }
         }
         let passes = |i: usize| {
             search_hit[i]
@@ -1043,7 +1051,71 @@ pub const fn refusal_text(refusal: Refusal) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::size_label;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use fuzzy_dedupe_domain::{RelationKind, ScanId, ScanResults};
+    use fuzzy_dedupe_engine::fixtures::{self, ScenarioKind};
+
+    use super::{ProjectionKey, RELATION_KINDS, findings_projection, size_label};
+    use crate::presentation::state::{QueueState, SortKey};
+
+    fn scenario_results(kind: ScenarioKind) -> Arc<ScanResults> {
+        fixtures::build(kind, ScanId::new(1), fixtures::DEFAULT_SEED)
+            .expect("fixture")
+            .results
+    }
+
+    fn key(results: &ScanResults, search: &str, filter: Option<RelationKind>) -> ProjectionKey {
+        ProjectionKey {
+            scan: Some(results.scan),
+            revision: 0,
+            search: search.to_owned(),
+            match_filter: filter,
+            sort: SortKey::default(),
+            expanded: BTreeSet::new(),
+        }
+    }
+
+    /// Every chip's count equals the groups the table shows with that chip
+    /// selected, under searches that match only part of a group: each
+    /// member's own file name, in every fixture scenario.
+    #[test]
+    fn chip_counts_equal_the_groups_each_chip_shows_under_a_search() {
+        let mut partial_searches = 0;
+        for kind in [ScenarioKind::Design, ScenarioKind::Mixed] {
+            let results = scenario_results(kind);
+            let queue = QueueState::default();
+            for group in &results.groups {
+                for member in &group.members {
+                    let search = member.name.as_str();
+                    let all = findings_projection(&results, &queue, key(&results, search, None));
+                    for relation in RELATION_KINDS {
+                        let shown = findings_projection(
+                            &results,
+                            &queue,
+                            key(&results, search, Some(relation)),
+                        );
+                        assert_eq!(
+                            all.counts.of(relation),
+                            shown.shown_groups.len(),
+                            "{kind:?}, search {search:?}, chip {relation:?}"
+                        );
+                    }
+                    assert_eq!(all.counts.all, all.shown_groups.len());
+                    let hits = group
+                        .members
+                        .iter()
+                        .filter(|m| m.name.to_lowercase().contains(&search.to_lowercase()))
+                        .count();
+                    if hits < group.members.len() {
+                        partial_searches += 1;
+                    }
+                }
+            }
+        }
+        assert!(partial_searches > 0, "no search matched part of a group");
+    }
 
     #[test]
     fn size_label_promotes_when_rounding_reaches_1024() {
