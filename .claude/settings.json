@@ -2,6 +2,8 @@
 	"enabledPlugins": {
 		"figma@claude-plugins-official": true,
 		"rust-analyzer-lsp@claude-plugins-official": true,
-		"context7@anthropic-plugin-directory": true
+		"context7@anthropic-plugin-directory": true,
+		"vectorlab-ui-ux-skills@anthropic-plugin-directory": true,
+		"frontend-design@anthropic-plugin-directory": true
 	}
 }
