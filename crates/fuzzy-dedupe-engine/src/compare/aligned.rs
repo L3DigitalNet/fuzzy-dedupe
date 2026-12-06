@@ -466,12 +466,11 @@ pub const INLINE_CHAR_LIMIT: usize = 4_096;
 /// diff, and the unique-line measure never looks at the rows.
 fn inline(a: &str, b: &str) -> InlineSpans {
     if a.chars().count() + b.chars().count() > INLINE_CHAR_LIMIT {
+        // An empty side has no span, as in the character diff.
         let whole = |s: &str| {
-            if s.is_empty() {
-                Vec::new()
-            } else {
-                vec![0..s.len()]
-            }
+            std::iter::once(0..s.len())
+                .filter(|r| !r.is_empty())
+                .collect()
         };
         return InlineSpans {
             a: whole(a),
@@ -541,6 +540,7 @@ fn copy(pane: &Pane, unique: &UniqueLines) -> CopyText {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::ops::Range;
     use std::sync::Arc;
 
     use fuzzy_dedupe_domain::{CompareMode, FileId, IgnoreOptions};
@@ -574,6 +574,11 @@ mod tests {
                 RowKind::Changed(_) => '~',
             })
             .collect()
+    }
+
+    /// A one-span list; `vec![a..b]` reads like a range of vectors.
+    fn one(range: Range<usize>) -> Vec<Range<usize>> {
+        std::iter::once(range).collect()
     }
 
     fn changed_spans(model: &AlignedComparison) -> Vec<InlineSpans> {
@@ -611,16 +616,16 @@ mod tests {
         assert_eq!(
             changed_spans(&model),
             [InlineSpans {
-                a: vec![0..la.len()],
-                b: vec![0..lb.len()],
+                a: one(0..la.len()),
+                b: one(0..lb.len()),
             }]
         );
         // Below the limit the character diff still runs.
         assert_eq!(
             changed_spans(&short),
             [InlineSpans {
-                a: vec![1..2],
-                b: vec![1..2],
+                a: one(1..2),
+                b: one(1..2),
             }]
         );
     }
@@ -630,13 +635,13 @@ mod tests {
     #[test]
     fn compare_the_inline_limit_counts_characters_of_both_sides() {
         let at = |extra: usize| {
-            let half = "é".repeat((INLINE_CHAR_LIMIT + extra) / 2 - 1);
+            let half = "é".repeat(INLINE_CHAR_LIMIT / 2 + extra / 2 - 1);
             compute(&format!("{half}A\n"), &format!("{half}B\n"))
         };
         let within = changed_spans(&at(0));
         let over = changed_spans(&at(2));
         let prefix = "é".len() * (INLINE_CHAR_LIMIT / 2 - 1);
-        assert_eq!(within[0].a, [prefix..prefix + 1]);
+        assert_eq!(within[0].a, one(prefix..prefix + 1));
         assert_eq!(over[0].a.len(), 1);
         assert_eq!(over[0].a[0].start, 0, "over the limit: the whole line");
     }
