@@ -505,13 +505,7 @@ impl View<'_> {
             ui,
             format!("{moved} of {} moved", plural(live.len(), "file", "files")),
         );
-        let fraction = if live.is_empty() {
-            0.0
-        } else {
-            f32::from(u16::try_from(moved).unwrap_or(u16::MAX))
-                / f32::from(u16::try_from(live.len()).unwrap_or(u16::MAX))
-        };
-        self.progress(ui, fraction);
+        self.progress(ui, progress_fraction(moved, live.len()));
         self.table(ui);
         self.supporting(
             ui,
@@ -1148,6 +1142,26 @@ fn rows_in(height: f32) -> usize {
     (height / ROW_HEIGHT).floor().max(1.0) as usize
 }
 
+/// The share of `total` that `done` is, for the progress bar: 0 for an
+/// empty run, never above 1.
+///
+/// Correct for any count. Rejected: converting each count through `u16`
+/// to reach a lossless `f32::from`, which saturated both sides above 65,535
+/// items, so 70,000 of 100,000 read as a full bar. The precision `as`
+/// gives up is harmless here: above 2^24 a count rounds to the nearest
+/// representable `f32`, a relative error near 6e-8, far below one pixel of
+/// any bar.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a ratio for display; the rounding above 2^24 is far below a pixel"
+)]
+fn progress_fraction(done: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    (done as f32 / total as f32).min(1.0)
+}
+
 /// The height of `rows` table rows.
 #[expect(
     clippy::cast_precision_loss,
@@ -1274,7 +1288,7 @@ mod tests {
     use fuzzy_dedupe_domain::{FileId, PlanItem, PlanItemStatus, PlanRevision};
     use fuzzy_dedupe_engine::cleanup_sim::RunReport;
 
-    use super::{Draft, merged_rows, newest_per_key, rows_for_pass};
+    use super::{Draft, merged_rows, newest_per_key, progress_fraction, rows_for_pass};
     use crate::presentation::state::{CleanupPhase, OperationState};
 
     fn item(target: u64, status: PlanItemStatus) -> PlanItem {
@@ -1422,6 +1436,26 @@ mod tests {
             "{} key comparisons for {items} items",
             comparisons.get()
         );
+    }
+
+    #[test]
+    fn progress_fraction_is_right_past_the_u16_range() {
+        let reads = |done, total, expected: f32| {
+            let fraction = progress_fraction(done, total);
+            assert!(
+                (fraction - expected).abs() < 1e-6,
+                "{done} of {total} reads {fraction}, not {expected}"
+            );
+        };
+        reads(0, 0, 0.0);
+        reads(1, 4, 0.25);
+        reads(65_535, 65_535, 1.0);
+        // Both sides past u16::MAX: the saturating conversion read 1 here.
+        reads(70_000, 100_000, 0.7);
+        reads(65_536, 131_072, 0.5);
+        reads(usize::MAX / 2, usize::MAX, 0.5);
+        reads(usize::MAX, usize::MAX, 1.0);
+        assert!(progress_fraction(65_535, 65_536) < 1.0, "one short of full");
     }
 
     #[test]
