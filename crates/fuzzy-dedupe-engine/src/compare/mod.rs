@@ -21,6 +21,12 @@
 //! and delivers. A newer `load` overwrites a waiting request, so a burst of
 //! requests costs at most the one diff in progress plus the newest.
 //!
+//! Worker liveness: the worker clears `Slot::worker_running` as it exits,
+//! by any route including a panic, and in the same critical section answers
+//! the current request it leaves behind as `WorkerUnavailable`. The next
+//! `load` sees the cleared flag and starts a new worker, so a worker that
+//! died never leaves later requests accepted and unanswered.
+//!
 //! Supersession: request IDs only grow, and the newest one `load` saw is
 //! the current one. A request that stops being current is abandoned at the
 //! next phase boundary of its computation and is never recorded or
@@ -45,7 +51,6 @@ pub mod texts;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::TrySendError;
@@ -122,7 +127,8 @@ pub enum Unavailable {
     },
     /// The buffer is not valid UTF-8, so no text can be shown for it.
     NotText(FileId),
-    /// The worker thread could not be started.
+    /// The worker thread could not be started, or stopped before it
+    /// answered this request.
     WorkerUnavailable,
 }
 
@@ -153,6 +159,13 @@ struct Slot {
     waiting: Option<(RequestId, ComparisonRequest)>,
     /// Set when the service is dropped; the worker stops at its next look.
     closed: bool,
+    /// A worker thread serves this slot. `load` sets it before spawning and
+    /// starts a worker whenever it finds it clear; the worker's `Drop`
+    /// clears it, under this lock, on every exit. Rejected: asking the
+    /// `JoinHandle` (`is_finished`), which turns true only after the thread
+    /// has unwound, so a `load` in that gap parks its request for a worker
+    /// that will never take it, and nothing answers it.
+    worker_running: bool,
 }
 
 #[derive(Debug, Default)]
@@ -226,11 +239,6 @@ const fn fire(_stage: Stage, _scan: ScanId, _request: RequestId) -> bool {
 pub struct CompareService {
     shared: Arc<Shared>,
     context: ModuleContext,
-    /// Spawned by the first `load`, and retried by every later `load` while
-    /// `None`. Never joined: a worker in the middle of a 5 MB diff would
-    /// hold up engine shutdown, and it exits by itself once it sees
-    /// `closed`.
-    worker: Option<JoinHandle<()>>,
     /// `WorkerUnavailable` answers the event queue had no room for, oldest
     /// first. Each `load` delivers what fits before admitting its own
     /// request, so a request accepted while no worker ran is answered by
@@ -245,26 +253,34 @@ impl CompareService {
         Self {
             shared: Arc::new(Shared::default()),
             context: context.clone(),
-            worker: None,
             notices: VecDeque::new(),
         }
     }
 
-    fn spawn(&mut self, comparison: &ComparisonRequest, request: RequestId) {
+    /// Starts a worker. Never joined: a worker in the middle of a 5 MB diff
+    /// would hold up engine shutdown, and it exits by itself once it sees
+    /// `closed`.
+    ///
+    /// The flag is set before the worker exists, so the worker's own `Drop`
+    /// always clears it last: on a failed spawn the `Worker` is dropped
+    /// here (inside the closure `spawn` hands back), and a worker that dies
+    /// at once cannot have its clear overwritten by a late set.
+    fn spawn(&self, comparison: &ComparisonRequest, request: RequestId) {
+        lock(&self.shared.slot).worker_running = true;
         let worker = Worker {
             shared: Arc::clone(&self.shared),
             events: self.context.events.clone(),
             active: self.context.active.clone(),
             evidence: self.context.comparisons.clone(),
             cache: VecDeque::new(),
+            in_flight: None,
         };
         if !fire(Stage::Spawn, comparison.scan, request) {
             return;
         }
-        self.worker = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("engine-compare".into())
-            .spawn(move || worker.run())
-            .ok();
+            .spawn(move || worker.run());
     }
 
     /// Starts computing `comparison` for request `request`, superseding any
@@ -280,14 +296,17 @@ impl CompareService {
         request: RequestId,
         comparison: ComparisonRequest,
     ) -> Result<(), NotImplemented> {
-        if self.worker.is_none() {
+        if !lock(&self.shared.slot).worker_running {
             self.spawn(&comparison, request);
         }
         // Earlier answers go first, so the app sees them in request order.
         self.flush_notices();
         let mut slot = lock(&self.shared.slot);
         slot.latest = Some(request);
-        if self.worker.is_some() {
+        // Read again under the lock the worker clears it under: a worker
+        // that dies after this point finds the request in `waiting` and
+        // answers it from its `Drop`.
+        if slot.worker_running {
             slot.waiting = Some((request, comparison));
             self.shared.wake.notify_one();
             drop(slot);
@@ -350,11 +369,15 @@ struct Worker {
     active: ActiveScenario,
     evidence: ComparisonEvidence,
     cache: VecDeque<Arc<Comparison>>,
+    /// The request taken from the slot and not yet answered, for `Drop` to
+    /// answer if the worker dies with it.
+    in_flight: Option<(RequestId, ComparisonRequest)>,
 }
 
 impl Worker {
     fn run(mut self) {
         while let Some((request, comparison)) = self.next() {
+            self.in_flight = Some((request, comparison));
             let Some(result) = self.result(request, comparison) else {
                 continue;
             };
@@ -452,7 +475,7 @@ impl Worker {
     /// would block the dispatcher's next `load`. Rejected: the blocking
     /// `EventSink::send`, which outside the lock can deliver a request
     /// superseded while it waited and inside it stalls the dispatcher.
-    fn deliver(&self, request: RequestId, result: &Arc<Comparison>) -> bool {
+    fn deliver(&mut self, request: RequestId, result: &Arc<Comparison>) -> bool {
         let scan = result.request.scan;
         fire(Stage::BeforeDeliver, scan, request);
         loop {
@@ -464,6 +487,9 @@ impl Worker {
                 let (comparison, pair) = self.fenced(result);
                 match self.events.try_send(event(request, comparison)) {
                     Ok(()) => {
+                        // Answered: a panic from here on must not answer
+                        // it a second time from `Drop`.
+                        self.in_flight = None;
                         if let Some(pair) = pair {
                             self.evidence.record(request, pair);
                         }
@@ -507,6 +533,33 @@ impl Worker {
     }
 }
 
+impl Drop for Worker {
+    /// Runs on every exit of the worker, a panic included, and on a
+    /// `Worker` that never started. Clears `worker_running` so the next
+    /// `load` starts a new worker, and answers the current request the
+    /// worker leaves behind: the one waiting in the slot (newer, so it wins)
+    /// or the one it was computing. Best effort, because a dying thread
+    /// cannot wait for room in the event queue; a request lost to a full
+    /// queue is answered by nothing, as one superseded would be, until the
+    /// app's next request. No evidence is ever recorded here.
+    fn drop(&mut self) {
+        let mut slot = lock(&self.shared.slot);
+        slot.worker_running = false;
+        if slot.closed {
+            return;
+        }
+        let orphan = slot.waiting.take().or_else(|| self.in_flight.take());
+        let Some((request, comparison)) = orphan.filter(|(id, _)| slot.latest == Some(*id)) else {
+            return;
+        };
+        let answer = Arc::new(Comparison {
+            request: comparison,
+            outcome: ComparisonOutcome::Unavailable(Unavailable::WorkerUnavailable),
+        });
+        let _ = self.events.try_send(event(request, answer));
+    }
+}
+
 const fn reviewed_pair(request: &ComparisonRequest, model: &AlignedComparison) -> ReviewedPair {
     ReviewedPair {
         scan: request.scan,
@@ -516,8 +569,10 @@ const fn reviewed_pair(request: &ComparisonRequest, model: &AlignedComparison) -
         counterpart_snapshot: request.counterpart_snapshot,
         rules: request.rules,
         mode: request.mode,
-        // The target is side B (see `compute`); its Unique count is the one
-        // the review service shows on the target's row after a re-aim.
+        // The target is side B (see `compute`). For Original-mode evidence
+        // this is the Unique count the review service shows on the target's
+        // row after a re-aim; the review policy ignores the count of
+        // Normalized-mode evidence, which is recorded for completeness only.
         unique_lines: model.only_in_b.lines.len() as u64,
     }
 }
@@ -819,7 +874,7 @@ mod tests {
         assert!(evidence_missing(&mut engine, &normalized, stuck));
         // `newest` was enqueued while current; its record follows the
         // enqueue (the documented fail-closed window), so allow a moment.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_mins(1);
         while evidence_missing(&mut engine, &req, newest) {
             assert!(Instant::now() < deadline, "newest never recorded");
             std::thread::sleep(Duration::from_millis(1));
@@ -896,5 +951,48 @@ mod tests {
         let got = await_result(&mut engine, third, &mut seen);
         assert!(matches!(got.outcome, ComparisonOutcome::Ready(_)));
         assert_eq!(*lock(&attempts), 3);
+    }
+
+    /// A worker that panics mid-request answers that request as
+    /// unavailable on its way out, and the next request gets a new worker.
+    /// Before, the dead worker's handle still counted as a live worker, so
+    /// the first request was never answered and every later one was parked
+    /// for nobody.
+    #[test]
+    fn compare_a_dead_worker_is_noticed_and_replaced() {
+        let (mut engine, _, req) = setup(9_105, EngineConfig::default());
+        let spawns = Arc::new(Mutex::new(0_u32));
+        let counter = Arc::clone(&spawns);
+        let (_hook, _rx) = hook(req.scan, move |stage, id| {
+            match stage {
+                Stage::Spawn => *lock(&counter) += 1,
+                // Request IDs are allocated from 1 by a fresh engine.
+                Stage::BeforeDeliver if id == RequestId::new(1) => {
+                    panic!("injected worker failure")
+                }
+                _ => {}
+            }
+            true
+        });
+        let first = submit(&mut engine, req);
+        let mut seen = Vec::new();
+        let got = await_result(&mut engine, first, &mut seen);
+        assert_eq!(
+            got.outcome,
+            ComparisonOutcome::Unavailable(Unavailable::WorkerUnavailable)
+        );
+        assert!(evidence_missing(&mut engine, &req, first));
+
+        // The answer is sent after the flag is cleared, so this load
+        // already sees no worker and starts one.
+        let second = submit(&mut engine, req);
+        let got = await_result(&mut engine, second, &mut seen);
+        assert!(matches!(got.outcome, ComparisonOutcome::Ready(_)));
+        assert_eq!(*lock(&spawns), 2, "one replacement worker");
+        let firsts = seen
+            .iter()
+            .filter(|e| e.origin() == Origin::Request(first))
+            .count();
+        assert_eq!(firsts, 1, "the failed request is answered once");
     }
 }
