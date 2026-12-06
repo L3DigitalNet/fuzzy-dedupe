@@ -32,9 +32,13 @@
 //! Folder problems (§11.6 "inline folder problems"): a missing folder is
 //! detected with one `std::fs::metadata` call per listed folder when the
 //! popup opens, never listing or opening anything inside it; `open` runs
-//! from intent dispatch, after the UI pass, so no filesystem call happens
-//! while drawing (spec §5.2). Folders the picker just returned are not
-//! checked: the portal chose them as existing directories. A nested folder
+//! from intent dispatch, after the UI pass. Each folder the picker adds is
+//! checked with the same probe, so a folder flagged at open and then
+//! removed and added back is judged as it is now, not as it was. The
+//! picked folders reach the popup only through `show`, so that check runs
+//! while drawing: a bounded exception to spec §5.2's rule, one metadata
+//! call per newly listed folder on the one frame a pick arrives.
+//! Removing a folder forgets its flag with it. A nested folder
 //! (one inside another listed folder, compared by path components with no
 //! link resolution, per the owner's "trust the root" decision) is scanned
 //! once, as part of the outer folder, and is a note, not an error; a
@@ -105,7 +109,9 @@ struct Form {
     /// The file-type editor's text while Edit… is open.
     file_types_text: String,
     editing_file_types: bool,
-    /// Listed folders whose metadata showed no directory at open.
+    /// Listed folders whose metadata showed no directory, at open or when
+    /// added. INVARIANT: holds only listed folders; `remove_folder` drops
+    /// a folder's entry with it, so a stale flag never outlives its row.
     missing: BTreeSet<PathBuf>,
     rules: RulesDraft,
     /// The Matching rules section is expanded (`36:2435`).
@@ -283,15 +289,35 @@ fn blocking_problem(draft: &Form) -> Option<&'static str> {
     }
 }
 
-/// Appends picked folders the list does not already hold, unprotected.
+/// Appends picked folders the list does not already hold, unprotected,
+/// each checked for existence as `open` checks the listed ones.
+///
+/// Rejected: trusting the picker, which returns existing folders, and
+/// clearing the flag unprobed. The portal answers for the folder as it was
+/// when chosen, and the probe keeps one rule for every listed folder,
+/// whichever way it arrived.
 fn add_folders(draft: &mut Form, picked: Vec<PathBuf>) {
     for path in picked {
         if !draft.folders.iter().any(|folder| folder.path == path) {
+            if folder_exists(&path) {
+                draft.missing.remove(&path);
+            } else {
+                draft.missing.insert(path.clone());
+            }
             draft.folders.push(ScanFolder {
                 path,
                 protect: false,
             });
         }
+    }
+}
+
+/// Removes folder `index` from the list, and its missing flag with it
+/// unless the same path is still listed at another index.
+fn remove_folder(draft: &mut Form, index: usize) {
+    let removed = draft.folders.remove(index);
+    if !draft.folders.iter().any(|f| f.path == removed.path) {
+        draft.missing.remove(&removed.path);
     }
 }
 
@@ -362,7 +388,7 @@ fn folder_table(ui: &mut Ui, draft: &mut Form, palette: &Palette) {
                 }
             }
             if let Some(index) = remove {
-                draft.folders.remove(index);
+                remove_folder(draft, index);
             }
         });
 }
