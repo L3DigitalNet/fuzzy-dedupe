@@ -3,9 +3,9 @@
 
 //! Versioned `preferences.toml` through the platform adapter (C-08, DR-009).
 //!
-//! The file is [`FILE_NAME`] in [`AppDirs::config_dir`], read with
-//! `std::fs::read` and written only through the app-owned writer
-//! [`AppFiles::write_atomic`]. This module is the whole mapping between
+//! The file is [`FILE_NAME`] in [`AppDirs::config_dir`], read with the
+//! app-owned writer's [`AppFiles::read_bounded`] (at most [`MAX_FILE_SIZE`]
+//! bytes) and written only through [`AppFiles::write_atomic`]. This module is the whole mapping between
 //! [`PreferencesState`] and the file, so `presentation/state.rs` never
 //! changes for it; `app.rs` decides when to load and when to store.
 //!
@@ -48,7 +48,9 @@
 //! structs below mirror only its fields.
 //!
 //! Error rules (C-08). The file is *unreadable* when it cannot be read for
-//! any reason but absence, is not TOML, has a missing or non-integer
+//! any reason but absence, including a link, a directory, a FIFO, a device
+//! or a second hard link at its name, or a size above [`MAX_FILE_SIZE`]; or
+//! when it is not TOML, has a missing or non-integer
 //! `version`, or has a key of the wrong TOML type (a string `zoom_percent`,
 //! an integer `theme`); it is *newer* when `version` is above
 //! [`PreferencesState::VERSION`]. Both give the defaults with a warning, and
@@ -97,6 +99,17 @@ use crate::ui::theme::Zoom;
 /// The file's name inside [`AppDirs::config_dir`].
 pub const FILE_NAME: &str = "preferences.toml";
 
+/// The largest `preferences.toml` [`load`] reads. A real file is a few
+/// kilobytes even with many scan folders and resized columns, so a larger
+/// one is not a preferences file this app wrote and is unreadable.
+///
+/// Rejected: an unbounded read. `load` runs on the main thread before the
+/// window opens, so a link to `/dev/zero` or a huge file at the name would
+/// exhaust memory, and a FIFO would block startup, before the user saw
+/// anything. `read_bounded` also refuses links and non-regular files
+/// without opening them.
+pub const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
 /// Why a file was set aside for the defaults.
 #[derive(Debug)]
 enum Rejected {
@@ -110,9 +123,9 @@ enum Rejected {
 #[must_use]
 pub fn load(dirs: &AppDirs) -> PreferencesState {
     let path = dirs.config_dir().join(FILE_NAME);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return PreferencesState::default(),
+    let bytes = match AppFiles::new(dirs).read_bounded(&path, MAX_FILE_SIZE) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return PreferencesState::default(),
         Err(err) => {
             tracing::warn!(path = %path.display(), %err, "preferences unreadable; using the defaults");
             return PreferencesState::default();
