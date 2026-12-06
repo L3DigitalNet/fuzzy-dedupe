@@ -786,6 +786,11 @@ impl ThemeOverride {
 
 /// Window geometry remembered across runs. No position: Wayland lets an
 /// application neither read nor set it (DR-009).
+///
+/// `width` and `height` are zoom-independent: points at zoom 1.0, which are
+/// logical pixels, so the window keeps its physical size across a restart
+/// at any zoom. `app::record_window` writes them and `app::viewport_for`
+/// restores them; both ends must agree on this unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowPreference {
     pub width: f32,

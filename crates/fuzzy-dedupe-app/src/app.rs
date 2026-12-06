@@ -81,6 +81,15 @@ pub fn viewport() -> egui::ViewportBuilder {
 
 /// [`viewport`] with the remembered size and maximized state, never below
 /// the minimum (DR-009; no position is remembered).
+///
+/// The remembered size is zoom-independent (see [`unzoomed_size`]) and is
+/// passed on unscaled. `egui_winit::create_winit_window_attributes`
+/// multiplies it by the context's zoom factor, and eframe 0.37 creates the
+/// window from a fresh context at zoom 1.0, before the app creator runs and
+/// long before `apply_preferences` restores the saved zoom. Rejected:
+/// storing egui's `inner_rect` size as reported, which is in points at the
+/// current zoom, so any zoom but 100% reopened the window at 1/zoom of its
+/// size.
 #[must_use]
 pub fn viewport_for(preferences: &PreferencesState) -> egui::ViewportBuilder {
     match preferences.window {
@@ -304,8 +313,8 @@ pub struct FuzzyDedupeApp {
     /// change to write.
     saved_preferences: PreferencesState,
     last_preferences_write: Option<Instant>,
-    /// The window size and maximized state egui last reported.
-    observed_window: Option<(Vec2, bool)>,
+    /// The window as `record_window` last saw it.
+    observed_window: WindowObserver,
 }
 
 /// Preference writes happen at most this often while a value keeps
@@ -389,7 +398,7 @@ impl FuzzyDedupeApp {
             cpu_usage: None,
             saved_preferences,
             last_preferences_write: None,
-            observed_window: None,
+            observed_window: WindowObserver::default(),
         })
     }
 
@@ -536,17 +545,9 @@ impl eframe::App for FuzzyDedupeApp {
 
 /// Copies the window's size and maximized state into the preferences when
 /// they change (DR-009; never its position). A minimized or not yet
-/// reported window leaves them as they are.
-///
-/// The first report only seeds `observed`: the window opening at its
-/// restored or default size is not a change, and C-08 forbids rewriting an
-/// unreadable or newer `preferences.toml` until the user changes something.
-fn record_window(
-    ctx: &Context,
-    observed: &mut Option<(Vec2, bool)>,
-    state: &mut PresentationState,
-) {
-    let (size, maximized, minimized) = ctx.input(|i| {
+/// reported window leaves them as they are. See [`observe_window`].
+fn record_window(ctx: &Context, observer: &mut WindowObserver, state: &mut PresentationState) {
+    let (inner, maximized, minimized) = ctx.input(|i| {
         let viewport = i.viewport();
         (
             viewport.inner_rect.map(|r| r.size()),
@@ -554,17 +555,99 @@ fn record_window(
             viewport.minimized,
         )
     });
-    let (Some(size), Some(maximized)) = (size, maximized) else {
-        return;
+    let report = WindowReport {
+        inner,
+        maximized,
+        minimized,
+        zoom: ctx.zoom_factor(),
     };
-    if minimized == Some(true) {
-        return;
+    if let Some(next) = observe_window(observer, report, state.preferences.window) {
+        state.preferences.window = Some(next);
     }
-    let previous = observed.replace((size, maximized));
-    if previous.is_none_or(|seen| seen == (size, maximized)) {
-        return;
+}
+
+/// One pass's window facts, as egui reports them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowReport {
+    /// `ViewportInfo::inner_rect`'s size, in points.
+    inner: Option<Vec2>,
+    maximized: Option<bool>,
+    minimized: Option<bool>,
+    /// This pass's zoom factor (`Context::zoom_factor`).
+    zoom: f32,
+}
+
+/// What [`observe_window`] carries from one pass to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WindowObserver {
+    /// The previous pass's zoom factor: the one this pass's `inner` was
+    /// measured at (see [`observe_window`]).
+    previous_zoom: Option<f32>,
+    /// The zoom-independent size and maximized state last seen.
+    seen: Option<(Vec2, bool)>,
+}
+
+/// Two sizes closer than this, in logical pixels, are the same window size.
+/// The point-to-logical round trip in `f32` drifts by about 1e-3 at window
+/// sizes; a real resize moves at least one physical pixel, which is at
+/// least 1/4 logical pixel at any common scale factor.
+const SAME_SIZE_TOLERANCE: f32 = 0.01;
+
+/// The window's size in points at zoom 1.0 (logical pixels), from `inner`
+/// in points as measured at `zoom`: the size that keeps the window's
+/// physical size whatever zoom the next start applies. Rounded to 1/100 so
+/// the stored value is stable across zoom round trips.
+#[must_use]
+pub fn unzoomed_size(inner: Vec2, zoom: f32) -> Vec2 {
+    let logical = inner * zoom;
+    Vec2::new(
+        (logical.x * 100.0).round() / 100.0,
+        (logical.y * 100.0).round() / 100.0,
+    )
+}
+
+/// The window preference to store after this pass, or `None` to leave
+/// `current` as it is. Pure: [`record_window`] feeds it egui's report.
+///
+/// Measurement zoom. egui-winit measures `inner_rect` before the pass
+/// begins, in points at the zoom then in effect, which is the previous
+/// pass's: a zoom set during a pass is applied only at the start of the
+/// next (`Context::set_zoom_factor`), after that measurement. So on the
+/// pass a zoom change lands, `inner` is still in the old zoom's points.
+/// Converting with the previous pass's zoom keeps a zoom change without a
+/// resize from reading as one; converting with this pass's would record a
+/// bogus size for that one pass and write it.
+///
+/// The first report only seeds the observer: the window opening at its
+/// restored or default size is not a change, and C-08 forbids rewriting an
+/// unreadable or newer `preferences.toml` until the user changes something.
+fn observe_window(
+    observer: &mut WindowObserver,
+    report: WindowReport,
+    current: Option<WindowPreference>,
+) -> Option<WindowPreference> {
+    // Updated on every pass, reported or not, so a zoom change while the
+    // window is minimized is not mistaken for the measurement zoom later.
+    let measured_zoom = observer
+        .previous_zoom
+        .replace(report.zoom)
+        .unwrap_or(report.zoom);
+    let (Some(inner), Some(maximized)) = (report.inner, report.maximized) else {
+        return None;
+    };
+    if report.minimized == Some(true) {
+        return None;
     }
-    let current = state.preferences.window;
+    let size = unzoomed_size(inner, measured_zoom);
+    let previous = observer.seen.replace((size, maximized));
+    let unchanged = previous.is_none_or(|(seen, was_maximized)| {
+        was_maximized == maximized
+            && (seen.x - size.x).abs() < SAME_SIZE_TOLERANCE
+            && (seen.y - size.y).abs() < SAME_SIZE_TOLERANCE
+    });
+    if unchanged {
+        return None;
+    }
     // A maximized window keeps the size it would restore to.
     let (width, height) = match current {
         Some(previous) if maximized => (previous.width, previous.height),
@@ -575,9 +658,7 @@ fn record_window(
         height,
         maximized,
     };
-    if current != Some(next) {
-        state.preferences.window = Some(next);
-    }
+    (current != Some(next)).then_some(next)
 }
 
 /// Applies the theme override and zoom preferences, only when they differ
@@ -751,4 +832,113 @@ pub fn run() -> eframe::Result {
     );
     drop(log_guard);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::Vec2;
+
+    use super::{WindowObserver, WindowReport, observe_window, unzoomed_size};
+    use crate::presentation::state::WindowPreference;
+
+    /// A pass's report for a window `logical` logical pixels in size,
+    /// measured at `measured_zoom` while the pass runs at `zoom`.
+    fn report(logical: Vec2, measured_zoom: f32, zoom: f32) -> WindowReport {
+        WindowReport {
+            inner: Some(logical / measured_zoom),
+            maximized: Some(false),
+            minimized: Some(false),
+            zoom,
+        }
+    }
+
+    fn window(width: f32, height: f32) -> WindowPreference {
+        WindowPreference {
+            width,
+            height,
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn unzoomed_size_is_points_at_zoom_one() {
+        assert_eq!(
+            unzoomed_size(Vec2::new(1280.0, 768.0), 1.25),
+            Vec2::new(1600.0, 960.0)
+        );
+        assert_eq!(
+            unzoomed_size(Vec2::new(1600.0, 960.0), 1.0),
+            Vec2::new(1600.0, 960.0)
+        );
+        // 1600 / 1.1 points back at 1.1 is 1600 again, not 1599.9999.
+        assert_eq!(
+            unzoomed_size(Vec2::new(1600.0, 960.0) / 1.1, 1.1),
+            Vec2::new(1600.0, 960.0)
+        );
+    }
+
+    /// The regression: at 150% a stored `inner_rect` size reopened the
+    /// window at 2/3 of its size, and each zoom change was recorded as a
+    /// resize. A zoom change without a resize must store nothing.
+    #[test]
+    fn a_zoom_change_without_a_resize_stores_nothing() {
+        let size = Vec2::new(1600.0, 960.0);
+        let mut observer = WindowObserver::default();
+        let stored = Some(window(1600.0, 960.0));
+        // Startup at 100%: seeds only.
+        assert_eq!(
+            observe_window(&mut observer, report(size, 1.0, 1.0), stored),
+            None
+        );
+        // The pass the zoom lands on: measured at 1.0, running at 1.5.
+        assert_eq!(
+            observe_window(&mut observer, report(size, 1.0, 1.5), stored),
+            None
+        );
+        // Steady at 150%, then back to 100% through the same transition.
+        for (measured, zoom) in [(1.5, 1.5), (1.5, 1.5), (1.5, 1.0), (1.0, 1.0)] {
+            assert_eq!(
+                observe_window(&mut observer, report(size, measured, zoom), stored),
+                None,
+                "measured at {measured}, running at {zoom}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resize_at_a_zoom_stores_the_unzoomed_size() {
+        let mut observer = WindowObserver::default();
+        let stored = Some(window(1600.0, 960.0));
+        let start = Vec2::new(1600.0, 960.0);
+        assert_eq!(
+            observe_window(&mut observer, report(start, 1.5, 1.5), stored),
+            None
+        );
+        let resized = Vec2::new(1800.0, 1000.0);
+        assert_eq!(
+            observe_window(&mut observer, report(resized, 1.5, 1.5), stored),
+            Some(window(1800.0, 1000.0))
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_its_restore_size() {
+        let mut observer = WindowObserver::default();
+        let stored = Some(window(1600.0, 960.0));
+        let start = Vec2::new(1600.0, 960.0);
+        assert_eq!(
+            observe_window(&mut observer, report(start, 1.0, 1.0), stored),
+            None
+        );
+        let mut maximized = report(Vec2::new(2560.0, 1400.0), 1.0, 1.0);
+        maximized.maximized = Some(true);
+        assert_eq!(
+            observe_window(&mut observer, maximized, stored),
+            Some(WindowPreference {
+                width: 1600.0,
+                height: 960.0,
+                maximized: true,
+            })
+        );
+    }
 }
