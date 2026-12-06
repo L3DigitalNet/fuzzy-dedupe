@@ -20,7 +20,9 @@ mod preferences_read {
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use fuzzy_dedupe_app::presentation::preferences::{self, FILE_NAME, MAX_FILE_SIZE};
+    use fuzzy_dedupe_app::presentation::preferences::{
+        self, FILE_NAME, LOGGED_TEXT_MAX, MAX_FILE_SIZE,
+    };
     use fuzzy_dedupe_app::presentation::state::PreferencesState;
     use fuzzy_dedupe_app::ui::theme::Zoom;
     use fuzzy_dedupe_platform::app_files::AppFiles;
@@ -44,6 +46,18 @@ mod preferences_read {
     /// `preferences::load` under a capturing subscriber: the result and
     /// every warning line it logged.
     fn load_logged(dirs: &AppDirs) -> (PreferencesState, Vec<String>) {
+        let (loaded, text) = load_with_log(dirs);
+        let warnings = text
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .map(str::to_owned)
+            .collect();
+        (loaded, warnings)
+    }
+
+    /// `preferences::load` under a capturing subscriber: the result and the
+    /// whole log text, every line of it.
+    fn load_with_log(dirs: &AppDirs) -> (PreferencesState, String) {
         let log = Captured::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -52,12 +66,7 @@ mod preferences_read {
             .finish();
         let loaded = tracing::subscriber::with_default(subscriber, || preferences::load(dirs));
         let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-        let warnings = text
-            .lines()
-            .filter(|line| line.contains("WARN"))
-            .map(str::to_owned)
-            .collect();
-        (loaded, warnings)
+        (loaded, text)
     }
 
     fn config_dirs(config: PathBuf, home: &Path) -> AppDirs {
@@ -174,5 +183,71 @@ mod preferences_read {
             "{warnings:?}"
         );
         assert_eq!(std::fs::read(&decoy).expect("read decoy"), before);
+    }
+
+    /// A newline, a forged log line and a 10 000-character tail: the shape
+    /// of a hand-made value meant to fake a log entry and flood the log.
+    fn hostile(tag: &str) -> String {
+        format!(
+            "{tag}\\n2026-12-06T00:00:00.000000Z  INFO fuzzy_dedupe: forged\\u001b[2K{}",
+            "A".repeat(10_000)
+        )
+    }
+
+    /// No log line holds a run of the tail longer than the field cap.
+    fn assert_fields_capped(text: &str) {
+        let too_long = "A".repeat(LOGGED_TEXT_MAX + 1);
+        assert!(!text.contains(&too_long), "uncapped field:\n{text}");
+        assert!(!text.contains('\u{1b}'), "raw ESC in the log:\n{text}");
+    }
+
+    /// The regression: a `%`-logged theme, column key and rejection reason
+    /// were written raw, so each forged its own line in the daily log.
+    #[test]
+    fn preferences_read_file_text_cannot_forge_log_lines() {
+        let dirs = dirs_for("forged-fields");
+        let contents = format!(
+            "version = 1\n[view]\ntheme = \"{theme}\"\n\
+             [findings.column_widths]\n\"{column}\" = 100.0\n\
+             [matching_rules]\nmode = \"{mode}\"\nminimum_similarity = 850\nrevision = 3\n\
+             [matching_rules.ignore]\nwhitespace = true\nline_endings = true\n\
+             letter_case = false\npunctuation = false\n",
+            theme = hostile("sepia"),
+            column = hostile("bogus"),
+            mode = hostile("telepathic"),
+        );
+        place_file(&dirs, contents.as_bytes());
+        let (loaded, text) = load_with_log(&dirs);
+        assert_eq!(loaded, PreferencesState::default());
+        // One warning each for the theme, the column and the rule set, and
+        // nothing else: a forged line would be a fourth.
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines.iter().all(|l| l.contains("WARN")), "{text}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("2026-12-06T00")),
+            "{text}"
+        );
+        assert_fields_capped(&text);
+    }
+
+    /// A TOML parse error quotes the offending line over several lines of
+    /// its own; the unreadable warning must still be one bounded line.
+    #[test]
+    fn preferences_read_a_parse_error_is_one_bounded_line() {
+        let dirs = dirs_for("forged-parse-error");
+        // A raw ESC is not allowed in a TOML string, so the parse error
+        // quotes this whole line, ESC and tail included.
+        let contents = format!(
+            "version = 1\ntheme = \"x\u{1b}[2K{}\"\n",
+            "A".repeat(10_000)
+        );
+        place_file(&dirs, contents.as_bytes());
+        let (loaded, text) = load_with_log(&dirs);
+        assert_eq!(loaded, PreferencesState::default());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains("preferences unreadable"), "{text}");
+        assert_fields_capped(&text);
     }
 }

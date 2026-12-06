@@ -110,6 +110,56 @@ pub const FILE_NAME: &str = "preferences.toml";
 /// without opening them.
 pub const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
+/// The most characters a [`FileText`] field puts in a log line.
+///
+/// Every legitimate value it carries is a short key or keyword (the longest,
+/// `exact_and_fuzzy`, is 15 characters), and 120 still keeps the first line
+/// of a TOML parse error ("TOML parse error at line N, column M") with the
+/// start of the line it quotes, which is what locates the fault. Anything
+/// longer is file content no log reader needs, repeated on every start.
+pub const LOGGED_TEXT_MAX: usize = 120;
+
+/// Text taken from `preferences.toml`, as a log field: control characters
+/// and other non-printable characters escaped (`\n`, `\u{1b}`), at most
+/// [`LOGGED_TEXT_MAX`] characters, ending in `…` when cut.
+///
+/// INVARIANT: every log field in this module whose text can come from the
+/// file (a key, a string value, a rejection reason, a TOML error's text,
+/// which quotes the offending line) goes through this wrapper. The log
+/// formatter writes a `%` field raw, so an unescaped newline in a hand-made
+/// file would forge whole lines in the daily log, and an uncapped value
+/// could add up to [`MAX_FILE_SIZE`] to it on every start. Rejected: `?`
+/// formatting, which escapes but does not cap. Paths and the platform's
+/// read errors are not file content and are logged as they are.
+struct FileText<'a>(&'a str);
+
+impl std::fmt::Display for FileText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        // `escape_debug` escapes every control character, the Unicode line
+        // and paragraph separators and the backslash, so an escaped value
+        // cannot be mistaken for a raw one.
+        let total: usize = self.0.chars().map(|c| c.escape_debug().len()).sum();
+        if total <= LOGGED_TEXT_MAX {
+            return self
+                .0
+                .chars()
+                .try_for_each(|c| write!(f, "{}", c.escape_debug()));
+        }
+        // Cut between escapes, never inside one, leaving room for the mark.
+        let mut written = 0;
+        for c in self.0.chars() {
+            let escaped = c.escape_debug();
+            if written + escaped.len() > LOGGED_TEXT_MAX - 1 {
+                break;
+            }
+            written += escaped.len();
+            write!(f, "{escaped}")?;
+        }
+        f.write_char('…')
+    }
+}
+
 /// Why a file was set aside for the defaults.
 #[derive(Debug)]
 enum Rejected {
@@ -134,6 +184,7 @@ pub fn load(dirs: &AppDirs) -> PreferencesState {
     match parse(&bytes) {
         Ok(preferences) => preferences,
         Err(Rejected::Unreadable(reason)) => {
+            let reason = FileText(&reason);
             tracing::warn!(path = %path.display(), %reason, "preferences unreadable; using the defaults");
             PreferencesState::default()
         }
@@ -512,7 +563,7 @@ impl FileV1 {
             });
 
         let theme = theme_from_key(&self.view.theme).unwrap_or_else(|| {
-            tracing::warn!(theme = %self.view.theme, "unknown stored theme; ignored");
+            tracing::warn!(theme = %FileText(&self.view.theme), "unknown stored theme; ignored");
             defaults.theme
         });
 
@@ -522,8 +573,12 @@ impl FileV1 {
                 Some(column) if usable_extent(width) => {
                     findings_column_widths.insert(column, width);
                 }
-                Some(_) => tracing::warn!(column = %key, width, "stored column width ignored"),
-                None => tracing::warn!(column = %key, "unknown column in preferences; ignored"),
+                Some(_) => {
+                    tracing::warn!(column = %FileText(&key), width, "stored column width ignored");
+                }
+                None => {
+                    tracing::warn!(column = %FileText(&key), "unknown column in preferences; ignored");
+                }
             }
         }
 
@@ -548,7 +603,7 @@ impl FileV1 {
         let saved_rules = self.matching_rules.and_then(|r| match r.into_rules() {
             Ok(rules) => Some(rules),
             Err(reason) => {
-                tracing::warn!(%reason, "stored matching rules ignored");
+                tracing::warn!(reason = %FileText(&reason), "stored matching rules ignored");
                 None
             }
         });
@@ -607,7 +662,7 @@ mod tests {
 
     use fuzzy_dedupe_domain::{MatchMode, Permille};
 
-    use super::{FileV1, Rejected, parse};
+    use super::{FileText, FileV1, LOGGED_TEXT_MAX, Rejected, parse};
     use crate::presentation::state::{PreferencesState, ThemeOverride, WindowPreference};
     use crate::ui::theme::Zoom;
 
@@ -786,6 +841,19 @@ mod tests {
     fn a_wrong_typed_theme_is_unreadable() {
         let (parsed, _) = parse_logged("version = 1\n[view]\ntheme = 5\n");
         assert!(matches!(parsed, Err(Rejected::Unreadable(_))));
+    }
+
+    /// The cap counts escaped characters, so an escape cannot push a field
+    /// past it, and a cut never splits an escape.
+    #[test]
+    fn file_text_escapes_and_caps() {
+        let fits = "a".repeat(LOGGED_TEXT_MAX);
+        assert_eq!(FileText(&fits).to_string(), fits);
+        let over = format!("{}\nb", "a".repeat(LOGGED_TEXT_MAX - 2));
+        let shown = FileText(&over).to_string();
+        assert_eq!(shown.chars().count(), LOGGED_TEXT_MAX - 1);
+        assert_eq!(shown, format!("{}…", "a".repeat(LOGGED_TEXT_MAX - 2)));
+        assert_eq!(FileText("x\r\n\u{1b}").to_string(), "x\\r\\n\\u{1b}");
     }
 
     /// What `store` writes reads back unchanged, every optional key filled.
