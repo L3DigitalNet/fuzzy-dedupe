@@ -25,7 +25,7 @@
 //! into `QueueState`, the single queue authority (plan D-003).
 
 mod integration {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -929,27 +929,98 @@ mod integration {
 
     // ── PV-T22-006: no fixture text in the logs ──────────────────────────
 
-    /// Every line of every fixture file of `kind` long enough that finding
-    /// it in a log can only mean document text was logged. Short lines
-    /// ("", "---", a lone word) could match ordinary log vocabulary.
-    fn canary_lines(kind: ScenarioKind) -> Vec<String> {
+    /// The length of one canary fragment, in characters. A leak of any run
+    /// of document text this long is caught, so a half line of 24 or more
+    /// characters cannot slip through the way it did when canaries were
+    /// whole lines. Shorter runs ("the", a lone word) could match ordinary
+    /// log vocabulary.
+    const FRAGMENT_CHARS: usize = 12;
+
+    /// Document text of a fixture scenario, cut into canaries.
+    struct Canaries {
+        /// Every `FRAGMENT_CHARS` window of every trimmed content line, minus
+        /// the windows the app may log legitimately (below).
+        fragments: HashSet<String>,
+        /// Whole trimmed lines of at least two fragments, for the controls.
+        long_lines: Vec<String>,
+    }
+
+    /// Whether a window is distinctive enough to stand for document text:
+    /// mostly letters and digits, so a rule of dashes or a run of spaces,
+    /// which log formatting also produces, is never a canary.
+    fn distinctive(window: &[char]) -> bool {
+        window.iter().filter(|c| c.is_alphanumeric()).count() * 2 >= window.len()
+    }
+
+    /// The canaries of every fixture file of `kind`.
+    ///
+    /// Windows found in a member's name, folder or display path are left
+    /// out: NFR-009 lets the logs record file paths, and fixture text can
+    /// quote a file name.
+    fn canaries(kind: ScenarioKind) -> Canaries {
         let scenario = fixtures::build(
             kind,
             fuzzy_dedupe_domain::ScanId::new(1),
             fixtures::DEFAULT_SEED,
         )
         .expect("fixture");
-        let mut lines = BTreeSet::new();
-        for member in scenario.results.groups.iter().flat_map(|g| &g.members) {
+        let members: Vec<_> = scenario
+            .results
+            .groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .collect();
+        let allowed: HashSet<String> = members
+            .iter()
+            .flat_map(|m| [&m.name, &m.folder, &m.display_path])
+            .flat_map(|text| {
+                let chars: Vec<char> = text.chars().collect();
+                chars
+                    .windows(FRAGMENT_CHARS)
+                    .map(|w| w.iter().collect::<String>())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut fragments = HashSet::new();
+        let mut long_lines = BTreeSet::new();
+        for member in &members {
             let bytes = scenario.contents.render(member.file).expect("content");
             for line in String::from_utf8_lossy(&bytes).lines() {
                 let line = line.trim();
-                if line.chars().count() >= 16 {
-                    lines.insert(line.to_owned());
+                let chars: Vec<char> = line.chars().collect();
+                if chars.len() >= 2 * FRAGMENT_CHARS {
+                    long_lines.insert(line.to_owned());
+                }
+                for window in chars.windows(FRAGMENT_CHARS) {
+                    if !distinctive(window) {
+                        continue;
+                    }
+                    let fragment: String = window.iter().collect();
+                    if !allowed.contains(&fragment) {
+                        fragments.insert(fragment);
+                    }
                 }
             }
         }
-        lines.into_iter().collect()
+        Canaries {
+            fragments,
+            long_lines: long_lines.into_iter().collect(),
+        }
+    }
+
+    /// Every canary fragment found anywhere in `logged`, sorted.
+    fn leaked_fragments(logged: &str, canaries: &Canaries) -> Vec<String> {
+        let mut found = BTreeSet::new();
+        for line in logged.lines() {
+            let chars: Vec<char> = line.chars().collect();
+            for window in chars.windows(FRAGMENT_CHARS) {
+                let fragment: String = window.iter().collect();
+                if canaries.fragments.contains(&fragment) {
+                    found.insert(fragment);
+                }
+            }
+        }
+        found.into_iter().collect()
     }
 
     /// The text of every file in the log directory. Read-only.
@@ -982,8 +1053,12 @@ mod integration {
     #[test]
     fn integration_a_fixture_scan_and_comparison_log_no_document_text() {
         let (dirs, guard) = install_logging("logs");
-        let canaries = canary_lines(ScenarioKind::Design);
-        assert!(canaries.len() >= 20, "enough canaries: {}", canaries.len());
+        let canaries = canaries(ScenarioKind::Design);
+        assert!(
+            canaries.fragments.len() >= 200,
+            "enough canaries: {}",
+            canaries.fragments.len()
+        );
 
         let mut h = launch_in(ScenarioKind::Design, dirs.clone());
         let previous = state(&h).scan.scan;
@@ -1020,22 +1095,27 @@ mod integration {
 
         let logged = log_text(&dirs);
         assert!(logged.contains("integration log marker 7f3a"), "{logged}");
-        let leaked: Vec<&String> = canaries
-            .iter()
-            .filter(|c| logged.contains(c.as_str()))
-            .collect();
+        let leaked = leaked_fragments(&logged, &canaries);
         assert!(leaked.is_empty(), "document text in the logs: {leaked:#?}");
     }
 
-    /// The negative control for the search above: a canary line logged at
-    /// debug is found, so an empty result is not a blind search.
+    /// The negative control for the search above: half of a canary line
+    /// logged at debug is found, so an empty result is not a blind search
+    /// and a partial leak is not missed.
     #[test]
-    fn integration_a_logged_canary_line_is_detected() {
+    fn integration_a_logged_half_canary_line_is_detected() {
         let (dirs, guard) = install_logging("logs-control");
-        let canaries = canary_lines(ScenarioKind::Design);
-        tracing::debug!(payload = %canaries[0], "diff payload");
+        let canaries = canaries(ScenarioKind::Design);
+        let line = canaries.long_lines.first().expect("a long fixture line");
+        let half: String = line.chars().take(line.chars().count() / 2).collect();
+        tracing::debug!(payload = %half, "diff payload");
         drop(guard);
-        assert!(log_text(&dirs).contains(canaries[0].as_str()));
+        let logged = log_text(&dirs);
+        assert!(!logged.contains(line.as_str()), "only half was logged");
+        assert!(
+            !leaked_fragments(&logged, &canaries).is_empty(),
+            "half of {line:?} logged but not detected"
+        );
     }
 
     // ── PV-T22-007: every queue entry point, one policy ──────────────────
