@@ -791,20 +791,30 @@ pub fn queue_box(member: &Member, view: &MemberView, queue: &QueueState) -> Queu
 }
 
 /// The Size cell in binary units (spec §11.4): bytes below 1 KiB, then one
-/// decimal of KiB, MiB or GiB, rounded to nearest.
+/// decimal of KiB, MiB, GiB or TiB, rounded to nearest. Never "1024.0" of a
+/// unit below TiB: a value that rounds up to it reads as 1.0 of the next.
+///
+/// Same rule as Queue identical copies' `binary_size`
+/// (`ui/dialogs/queue_identical.rs`); a change to one belongs in both.
 #[must_use]
 pub fn size_label(bytes: u64) -> String {
-    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
+    // u128: `bytes * 10` overflows u64 for any size above u64::MAX / 10
+    // (about 1.6 EiB), which a corrupt or synthetic size can reach.
+    let wide = u128::from(bytes);
+    let mut divisor: u128 = 1024;
+    let mut tenths = (wide * 10 + divisor / 2) / divisor;
     let mut unit = 0;
-    let mut divisor: u64 = 1024;
-    while unit + 1 < UNITS.len() && bytes >= divisor * 1024 {
+    // Promote on the rounded value, not on `bytes >= 1024 * divisor`:
+    // 1,048,575 bytes is below 1 MiB but rounds to 1024.0 KiB.
+    while tenths >= 10_240 && unit + 1 < UNITS.len() {
         divisor *= 1024;
+        tenths = (wide * 10 + divisor / 2) / divisor;
         unit += 1;
     }
-    let tenths = (bytes * 10 + divisor / 2) / divisor;
     format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
 }
 
@@ -1027,6 +1037,39 @@ pub const fn refusal_text(refusal: Refusal) -> &'static str {
         Refusal::UnknownFile => "That file is not in the current results.",
         Refusal::EvidenceUnavailable | Refusal::EvidenceMismatch => {
             "The comparison changed; compare again before queueing."
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size_label;
+
+    #[test]
+    fn size_label_promotes_when_rounding_reaches_1024() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = KIB * 1024;
+        const GIB: u64 = MIB * 1024;
+        const TIB: u64 = GIB * 1024;
+        let cases = [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (KIB, "1.0 KiB"),
+            (1075, "1.0 KiB"),
+            (1076, "1.1 KiB"),
+            // 1023.95 KiB rounds to 1024.0, so it reads 1.0 MiB.
+            (1_048_524, "1023.9 KiB"),
+            (1_048_525, "1.0 MiB"),
+            (MIB - 1, "1.0 MiB"),
+            (MIB, "1.0 MiB"),
+            (GIB - 1, "1.0 GiB"),
+            (TIB - 1, "1.0 TiB"),
+            (TIB, "1.0 TiB"),
+            (1024 * TIB, "1024.0 TiB"),
+            (u64::MAX, "16777216.0 TiB"),
+        ];
+        for (bytes, label) in cases {
+            assert_eq!(size_label(bytes), label, "{bytes} bytes");
         }
     }
 }
