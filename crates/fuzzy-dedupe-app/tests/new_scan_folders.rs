@@ -29,7 +29,6 @@ mod new_scan_folders {
     use fuzzy_dedupe_domain::{
         IgnoreOptions, MatchMode, MatchingRules, Permille, RulesRevision, ScanFolder, ScanSetup,
     };
-    use fuzzy_dedupe_engine::service::EngineRequest;
 
     /// What the popup reads and writes, owned across frames.
     struct Rig {
@@ -176,8 +175,7 @@ mod new_scan_folders {
         click(&mut h, "Start scan");
         let sent = h.state_mut().intents.drain();
         assert!(
-            sent.iter()
-                .any(|i| matches!(i, UiIntent::Submit(EngineRequest::StartScan(_)))),
+            sent.iter().any(|i| matches!(i, UiIntent::StartNewScan(_))),
             "Start scan is no longer blocked: {sent:?}"
         );
     }
@@ -193,9 +191,7 @@ mod new_scan_folders {
         click(&mut h, "Start scan");
         let sent = h.state_mut().intents.drain();
         assert!(
-            !sent
-                .iter()
-                .any(|i| matches!(i, UiIntent::Submit(EngineRequest::StartScan(_)))),
+            !sent.iter().any(|i| matches!(i, UiIntent::StartNewScan(_))),
             "a missing folder still blocks Start scan: {sent:?}"
         );
     }

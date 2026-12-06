@@ -19,15 +19,19 @@
 //! file never touches a source file.
 //!
 //! Start scan pushes, in order: the committed setup (`SetScanSetup`) and,
-//! when they changed, the saved rules (`SetSavedRules`); then the review
-//! service's `ClearForNewScan`; then `StartScan`. The popup itself closes
-//! as `submit` returns, before any of them is dispatched. The clear-then-
-//! start order is the plan's (T16) and relies on `commands::dispatch`
-//! running intents in queue order: the clear, a synchronous review command,
+//! when they changed, the saved rules (`SetSavedRules`); then
+//! `StartNewScan`. The popup itself closes as `submit` returns, before any
+//! of them is dispatched. `StartNewScan` submits `StartScan` and, only if
+//! the engine admits it, runs the review service's `ClearForNewScan`, which
 //! empties the queue and every Kept, per-file Protect and acknowledgment
-//! decision of the scan being replaced (FR-026) before the job that
-//! replaces it is admitted, while folder protection survives in the setup
-//! the start carries (C-05 I-9).
+//! decision of the scan being replaced (FR-026), while folder protection
+//! survives in the setup the start carries (C-05 I-9). A refused start
+//! (Busy, a stopped engine) clears nothing and the status bar says why; the
+//! old results stay with their decisions. The setup and rules are stored
+//! either way: they are the user's form input, not review decisions, and
+//! keeping them spares retyping the form to try again. Rejected: keeping
+//! the popup open on a refusal, which the popup cannot see (the answer
+//! arrives at dispatch, after it has closed).
 //!
 //! Folder problems (§11.6 "inline folder problems"): a missing folder is
 //! detected with one `std::fs::metadata` call per listed folder when the
@@ -50,7 +54,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Id, Layout, RichText, Sense, Stroke, Ui, Vec2};
 use fuzzy_dedupe_domain::{ScanFolder, ScanSetup};
 use fuzzy_dedupe_engine::fixtures;
-use fuzzy_dedupe_engine::service::{EngineRequest, ReviewCommand, StartScan};
+use fuzzy_dedupe_engine::service::StartScan;
 use fuzzy_dedupe_platform::picker::PickRequest;
 
 use crate::presentation::commands::UiIntent;
@@ -228,9 +232,9 @@ pub fn footer(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogRe
 }
 
 /// Start scan: refuses with an inline message while the draft cannot
-/// start, otherwise commits the setup and rules, clears the review
-/// decisions and starts the simulated scan, in the order the file header
-/// explains, and closes.
+/// start, otherwise commits the setup and rules and asks for the simulated
+/// scan, whose admission alone clears the review decisions (see the file
+/// header), and closes.
 pub fn submit(draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResponse {
     start(&mut draft.form, cx)
 }
@@ -256,19 +260,14 @@ fn start(draft: &mut Form, cx: &mut DialogCx<'_>) -> DialogResponse {
     if cx.preferences.saved_rules != Some(rules) {
         cx.intents.push(UiIntent::SetSavedRules(rules));
     }
-    cx.intents.push(UiIntent::Review {
-        command: ReviewCommand::ClearForNewScan,
-        invoker: None,
-    });
     // MS-1 scans are simulated (C-03): the engine replays the fixture
     // scenario the app runs on, the one `measure` selects at startup.
-    cx.intents
-        .push(UiIntent::Submit(EngineRequest::StartScan(StartScan {
-            setup,
-            rules,
-            scenario: crate::measure::startup_scenario(),
-            seed: fixtures::DEFAULT_SEED,
-        })));
+    cx.intents.push(UiIntent::StartNewScan(StartScan {
+        setup,
+        rules,
+        scenario: crate::measure::startup_scenario(),
+        seed: fixtures::DEFAULT_SEED,
+    }));
     DialogResponse::Close
 }
 

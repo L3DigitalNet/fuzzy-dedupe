@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Requests the engine refuses (ledger 15): what Review cleanup shows when
-//! its plan request is not admitted, and what a refused Start scan leaves of
-//! the current review.
+//! its plan request is not admitted, and that a refused Start scan leaves
+//! the current review's decisions alone.
 //!
 //! The rig runs the app's frame order over its public seams, as
 //! `cleanup_dialog.rs` does: drain engine events into `events::apply`, poll
@@ -32,6 +32,7 @@ mod refused_requests {
     };
     use fuzzy_dedupe_app::ui::widgets::dialog_host;
     use fuzzy_dedupe_app::ui::{glyphs, theme};
+    use fuzzy_dedupe_domain::{MemberDecision, ScanFolder, ScanSetup};
     use fuzzy_dedupe_engine::fixtures::ScenarioKind;
     use fuzzy_dedupe_engine::service::{Engine, EngineConfig, SubmitError};
     use fuzzy_dedupe_platform::dirs::AppDirs;
@@ -209,8 +210,77 @@ mod refused_requests {
         assert!(h.query_by_label(NOT_BUILT).is_none());
         assert!(h.query_by_label(BUILDING).is_none());
         assert!(
-            h.query_by_role_and_label(Role::Button, "Try again").is_none(),
+            h.query_by_role_and_label(Role::Button, "Try again")
+                .is_none(),
             "Try again belongs to the refused state only"
+        );
+    }
+
+    #[test]
+    fn refused_requests_a_refused_start_scan_keeps_every_review_decision() {
+        let mut h = launch("start-busy");
+        // An existing folder, so Start scan's own checks pass and only the
+        // engine can refuse it.
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        h.state_mut().state.preferences.scan_setup = ScanSetup {
+            folders: vec![ScanFolder {
+                path: folder,
+                protect: false,
+            }],
+            file_types: Vec::new(),
+        };
+        let before = h.state().state.clone();
+        assert!(before.queue.queued_count() > 0, "the design queue");
+        assert!(
+            before
+                .queue
+                .decisions
+                .values()
+                .any(|d| *d == MemberDecision::Kept),
+            "the design scenario holds a Kept decision"
+        );
+
+        h.state_mut().refuse = Some(SubmitError::Busy);
+        open(&mut h, DialogKind::NewScan);
+        h.get_by_role_and_label(Role::Button, "Start scan").click();
+        h.run();
+        let s = &h.state().state;
+        assert_eq!(s.dialog.dialog(), None, "Start scan closed the popup");
+        assert_eq!(s.queue.entries, before.queue.entries, "the queue is kept");
+        assert_eq!(s.queue.decisions, before.queue.decisions, "decisions kept");
+        let view = s.queue.view.as_ref().expect("view");
+        assert_eq!(
+            view.queue.len(),
+            before.queue.queued_count(),
+            "the review service's queue is kept"
+        );
+        assert_eq!(s.scan.scan, before.scan.scan, "no scan was started");
+        assert_eq!(
+            s.status.as_ref().map(|m| m.text.as_str()),
+            Some(commands::submit_error_text(SubmitError::Busy)),
+            "the status bar says why nothing started"
+        );
+        // The form input is kept for the next try; it is not a decision.
+        assert_eq!(
+            s.preferences.scan_setup, before.preferences.scan_setup,
+            "the setup is stored"
+        );
+
+        // Admitted, Start scan clears the replaced scan's decisions as
+        // before.
+        h.state_mut().refuse = None;
+        open(&mut h, DialogKind::NewScan);
+        h.get_by_role_and_label(Role::Button, "Start scan").click();
+        h.run();
+        let s = &h.state().state;
+        assert_ne!(s.scan.scan, before.scan.scan, "a new scan was admitted");
+        assert!(s.queue.entries.is_empty(), "the queue is cleared");
+        assert!(
+            !s.queue
+                .decisions
+                .values()
+                .any(|d| matches!(d, MemberDecision::Kept | MemberDecision::Queued)),
+            "the decisions are cleared"
         );
     }
 
@@ -222,7 +292,8 @@ mod refused_requests {
         h.get_by_label(NOT_BUILT);
         h.get_by_label(commands::submit_error_text(SubmitError::Stopped));
         assert!(
-            h.query_by_role_and_label(Role::Button, "Try again").is_none(),
+            h.query_by_role_and_label(Role::Button, "Try again")
+                .is_none(),
             "asking a stopped engine again cannot succeed"
         );
         h.get_by_role_and_label(Role::Button, "Cancel");

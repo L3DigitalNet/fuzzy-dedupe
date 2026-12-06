@@ -24,7 +24,7 @@ use fuzzy_dedupe_domain::{
 };
 use fuzzy_dedupe_engine::compare::ComparisonRequest;
 use fuzzy_dedupe_engine::service::{
-    Engine, EngineRequest, Origin, ReviewCommand, ReviewStatus, SubmitError,
+    Engine, EngineRequest, Origin, ReviewCommand, ReviewStatus, StartScan, SubmitError,
 };
 use fuzzy_dedupe_platform::dirs::AppDirs;
 use fuzzy_dedupe_platform::open::{Location, OpenHandle, Opener};
@@ -98,6 +98,16 @@ pub enum UiIntent {
     },
     /// An asynchronous engine job (C-02): scans, comparisons, cleanup.
     Submit(EngineRequest),
+    /// New scan's Start scan: submit `StartScan` and, only once the engine
+    /// admits it, clear the review decisions of the scan it replaces
+    /// (`ReviewCommand::ClearForNewScan`, FR-026). A refused start
+    /// discards nothing.
+    ///
+    /// One intent, not a `Review` clear queued before a `Submit`: only the
+    /// dispatcher sees the submit answer, so only it can make the clear
+    /// depend on admission. The pair of separate intents still works for
+    /// callers that want the unconditional clear.
+    StartNewScan(StartScan),
     Quit,
 }
 
@@ -130,6 +140,7 @@ impl UiIntent {
             Self::CopyText(_) => "CopyText",
             Self::Review { .. } => "Review",
             Self::Submit(_) => "Submit",
+            Self::StartNewScan(_) => "StartNewScan",
             Self::Quit => "Quit",
         }
     }
@@ -139,6 +150,7 @@ impl UiIntent {
     pub fn engine_request(&self) -> Option<EngineRequest> {
         match self {
             Self::Submit(request) => Some(request.clone()),
+            Self::StartNewScan(start) => Some(EngineRequest::StartScan(start.clone())),
             _ => None,
         }
     }
@@ -392,7 +404,7 @@ pub fn dispatch(
         UiIntent::Review { command, invoker } => {
             review(state, services, command, invoker, followups);
         }
-        UiIntent::Submit(_) => {
+        UiIntent::Submit(_) | UiIntent::StartNewScan(_) => {
             if let Some(request) = intent.engine_request() {
                 let answer = services.engine.submit(request);
                 settle_submit(&intent, answer, state, services, followups);
@@ -539,15 +551,30 @@ pub fn settle_submit(
     services: &mut Services,
     followups: &mut IntentQueue,
 ) {
-    let _ = (services, followups);
-    let UiIntent::Submit(request) = intent else {
+    let Some(request) = intent.engine_request() else {
         return;
     };
     if matches!(request, EngineRequest::BuildCleanupPlan(_)) {
         state.operation.plan_refused = answer.err();
     }
     match answer {
-        Ok(origin) => events::note_submitted(state, origin, request),
+        Ok(origin) => {
+            if matches!(intent, UiIntent::StartNewScan(_)) {
+                // Admitting `StartScan` leaves the review service alone,
+                // and the new scan's results are installed into it only by
+                // a later frame's `Engine::drain_events`, on this thread, so
+                // clearing right after admission is the same as clearing
+                // right before it: the clear can never reach the new scan.
+                review(
+                    state,
+                    services,
+                    ReviewCommand::ClearForNewScan,
+                    None,
+                    followups,
+                );
+            }
+            events::note_submitted(state, origin, &request);
+        }
         Err(err) => report_submit_error(state, err),
     }
 }

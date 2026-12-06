@@ -36,7 +36,7 @@ mod form_popups {
         MatchMode, MatchingRules, MemberDecision, MemberRole, Permille, QueueOrigin, QueueScope,
         ScanFolder, ScanSetup,
     };
-    use fuzzy_dedupe_engine::service::{EngineConfig, EngineRequest, ReviewCommand};
+    use fuzzy_dedupe_engine::service::{EngineConfig, ReviewCommand};
     use fuzzy_dedupe_platform::dirs::AppDirs;
     use fuzzy_dedupe_platform::fonts::SystemFontLookup;
     use fuzzy_dedupe_platform::log_retention::LogDate;
@@ -668,7 +668,7 @@ mod form_popups {
     }
 
     #[test]
-    fn form_popups_start_scan_sends_close_clear_then_start_in_that_order() {
+    fn form_popups_start_scan_commits_the_setup_then_one_start_that_clears_on_admission() {
         let (h, _p) = launch("scan-order");
         let s = state(&h);
         let mut preferences = s.preferences.clone();
@@ -696,28 +696,29 @@ mod form_popups {
         let mut draft = new_scan::open(&mut cx);
         assert_eq!(new_scan::submit(&mut draft, &mut cx), DialogResponse::Close);
         let sent = intents.drain();
-        let clear = sent
+        // The clear rides on the start (`UiIntent::StartNewScan`), so the
+        // dispatcher can skip it when the engine refuses the start; a
+        // separate clear queued by the popup would run either way.
+        assert!(
+            !sent.iter().any(|i| matches!(
+                i,
+                UiIntent::Review {
+                    command: ReviewCommand::ClearForNewScan,
+                    ..
+                }
+            )),
+            "no unconditional clear: {sent:?}"
+        );
+        let committed = sent
             .iter()
-            .position(|i| {
-                matches!(
-                    i,
-                    UiIntent::Review {
-                        command: ReviewCommand::ClearForNewScan,
-                        ..
-                    }
-                )
-            })
-            .expect("the clear-for-new-scan command");
+            .position(|i| *i == UiIntent::SetScanSetup(setup(&[(crate_dir("src"), true)])))
+            .expect("the setup is committed");
         let start = sent
             .iter()
-            .position(|i| matches!(i, UiIntent::Submit(EngineRequest::StartScan(_))))
-            .expect("StartScan");
-        assert!(clear < start, "clear before start: {sent:?}");
-        assert!(
-            sent.contains(&UiIntent::SetScanSetup(setup(&[(crate_dir("src"), true)]))),
-            "the setup is committed: {sent:?}"
-        );
-        let UiIntent::Submit(EngineRequest::StartScan(request)) = &sent[start] else {
+            .position(|i| matches!(i, UiIntent::StartNewScan(_)))
+            .expect("StartNewScan");
+        assert!(committed < start, "setup before start: {sent:?}");
+        let UiIntent::StartNewScan(request) = &sent[start] else {
             unreachable!()
         };
         assert_eq!(request.setup, setup(&[(crate_dir("src"), true)]));
