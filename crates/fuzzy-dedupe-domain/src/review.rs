@@ -138,7 +138,11 @@ pub struct QueuedTarget {
 /// Only the engine creates these, from the comparison service's own result
 /// for a request ID (C-04), so presentation cannot supply evidence it did not
 /// receive. `unique_lines` is the §10.1 measure of `target` against
-/// `counterpart` in `mode`.
+/// `counterpart` in `mode`. The review policy treats it as the row's Unique
+/// count only when `mode` is Original, because §10.1 defines Unique by
+/// original text: Normalized evidence still records which counterpart the
+/// user reviewed, but its count can never waive Review unique text (the
+/// engine's `review::policy`, settled interpretation 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReviewedPair {
     pub scan: ScanId,

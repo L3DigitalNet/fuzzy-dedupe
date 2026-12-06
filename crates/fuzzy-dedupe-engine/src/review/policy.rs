@@ -69,21 +69,27 @@
 //!    a queue request replacing Kept) are not; Make this the reference's
 //!    removal of the new reference is, because the approval ended by the
 //!    role change rather than by the user's removal of it.
-//! 9. *Fresh comparison evidence refreshes an edge-less Compare count.* A
-//!    Compare counterpart with no direct edge has only the comparison's
+//! 9. *Fresh Original-mode evidence refreshes an edge-less Compare count.*
+//!    A Compare counterpart with no direct edge has only the comparison's
 //!    Unique count, which describes the snapshots and rules it was measured
 //!    under. Accepted evidence for the same pair replaces it, and once any
-//!    of those components changes the count is unknown, not reused.
+//!    of those components changes the count is unknown, not reused. Only
+//!    Original-mode evidence is a measurement: §10.1 defines Unique by
+//!    original text, and a Normalized count applies the matching rules to
+//!    both sides first, so it can be 0 while original lines are unique.
+//!    Normalized evidence still makes the reviewed member the counterpart
+//!    (interpretation 3) but neither sets nor replaces the count, so it can
+//!    never waive Review unique text. See `choose_counterpart`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use fuzzy_dedupe_domain::{
-    CounterpartBasis, CounterpartLink, DecisionBinding, DecisionKind, EvidenceUpdate, FileId,
-    Group, GroupId, InvalidatedDecision, Measurement, MemberDecision, MemberRole, QueueOrigin,
-    QueueScope, QueuedTarget, Refusal, ReviewedPair, RulesRevision, ScanId, ScanResults,
-    SnapshotId, ValidationView, rule_counterpart,
+    CompareMode, CounterpartBasis, CounterpartLink, DecisionBinding, DecisionKind, EvidenceUpdate,
+    FileId, Group, GroupId, InvalidatedDecision, Measurement, MemberDecision, MemberRole,
+    QueueOrigin, QueueScope, QueuedTarget, Refusal, ReviewedPair, RulesRevision, ScanId,
+    ScanResults, SnapshotId, ValidationView, rule_counterpart,
 };
 
 use super::forecast::{self, ForecastFacts};
@@ -133,9 +139,11 @@ struct Approval {
 }
 
 /// A counterpart chosen by reviewing in Compare (§10.1). `measured` is the
-/// binding of the comparison that supplied `link.unique_lines`, set only
-/// when the pair has no direct edge; with an edge the count is the edge's
-/// own and `measured` is `None`. See [`ReviewState::unique_now`].
+/// binding of the Original-mode comparison that supplied
+/// `link.unique_lines`, set only when the pair has no direct edge; with an
+/// edge the count is the edge's own and `measured` is `None`, and so it is
+/// when no Original-mode comparison of the pair was accepted. See
+/// [`ReviewState::unique_now`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Chosen {
     link: CounterpartLink,
@@ -773,9 +781,12 @@ impl ReviewState {
     /// The row's Unique count against `link`'s counterpart, if known. With
     /// a direct edge it is the edge's own value, as for every rule link.
     /// Without one (a Compare choice of an unmeasured member) it is the
-    /// reviewed comparison's count, valid only while that comparison's
-    /// binding is the pair's current one: a snapshot or rules change makes
-    /// it unknown until fresh evidence for the pair is accepted.
+    /// reviewed Original-mode comparison's count, valid only while that
+    /// comparison's binding is the pair's current one: a snapshot or rules
+    /// change makes it unknown until fresh Original-mode evidence for the
+    /// pair is accepted. A choice made on Normalized evidence alone has no
+    /// `measured` binding, so its count is unknown (settled
+    /// interpretation 9).
     fn unique_now(&self, group: usize, file: FileId, link: CounterpartLink) -> Option<u64> {
         if self
             .group(group)
@@ -848,12 +859,21 @@ impl ReviewState {
     /// returns whether the counterpart changed. Callers reconcile
     /// afterwards.
     ///
-    /// A new counterpart gets a `ReviewedInCompare` link. Reviewing the
-    /// current one again keeps the link, but when the pair has no direct
-    /// edge the accepted evidence replaces its Unique count and measured
-    /// binding (settled interpretation 9). Rejected: returning early on an
-    /// unchanged counterpart, which kept a count measured on older
-    /// snapshots after fresh evidence said otherwise.
+    /// Any accepted evidence, in either Compare mode, makes the reviewed
+    /// member the counterpart (§10.1). A new counterpart gets a
+    /// `ReviewedInCompare` link. When the pair has no direct edge, only
+    /// Original-mode evidence is a Unique measurement (settled
+    /// interpretation 9): it sets the link's count and measured binding, and
+    /// on the unchanged counterpart replaces them. Normalized evidence
+    /// leaves them as they were, so a new edge-less choice it made has an
+    /// unknown count and a current Original count survives it.
+    ///
+    /// Rejected: returning early on an unchanged counterpart, which kept a
+    /// count measured on older snapshots after fresh evidence said
+    /// otherwise. Rejected: taking the count from either mode, which let a
+    /// Normalized count of 0 (lines that differ only in what the scan's
+    /// matching rules ignore count as matched) waive Review unique text for
+    /// a file whose original text has lines its counterpart lacks.
     fn choose_counterpart(
         &mut self,
         group: usize,
@@ -863,34 +883,34 @@ impl ReviewState {
     ) -> bool {
         let edge = self.group(group).edge_between(file, counterpart).copied();
         // `usable_counterpart` accepted `reviewed` only if it describes the
-        // pair now, so its binding is the pair's current one.
-        let measured = if edge.is_none() {
-            reviewed.map(ReviewedPair::binding)
-        } else {
-            None
-        };
+        // pair now, so its binding is the pair's current one. A direct edge
+        // supplies its own count, so evidence measures only an edge-less pair.
+        let measurement = reviewed.filter(|p| edge.is_none() && p.mode == CompareMode::Original);
         if self.counterpart(group, file) == Some(counterpart) {
-            if let (Some(pair), Some(chosen)) = (reviewed, self.chosen.get_mut(&file))
-                && edge.is_none()
-            {
+            if let (Some(pair), Some(chosen)) = (measurement, self.chosen.get_mut(&file)) {
                 chosen.link.unique_lines = pair.unique_lines;
-                chosen.measured = measured;
+                chosen.measured = Some(pair.binding());
             }
             return false;
         }
         // No direct edge means no score to show (§10.1); the Unique count
-        // then comes from the comparison the user reviewed. Without
-        // evidence (unreachable: a request without it must name the current
-        // counterpart) the count stays unknown through `measured`.
+        // then comes from the Original-mode comparison the user reviewed.
+        // Without one (Normalized evidence, or none, which is unreachable
+        // because a request without evidence must name the current
+        // counterpart) the count stays unknown through `measured`. The 0
+        // stored in the link then is a placeholder that `unique_now` never
+        // returns, so no review decision reads it; `CounterpartLink` has no
+        // unknown value, so presentation still shows it as the row's Unique.
         let link = CounterpartLink {
             counterpart,
             basis: CounterpartBasis::ReviewedInCompare,
             measurement: edge.and_then(|e| e.measurement_from(file)),
             unique_lines: edge
                 .and_then(|e| e.unique_lines_of(file))
-                .or_else(|| reviewed.map(|p| p.unique_lines))
+                .or_else(|| measurement.map(|p| p.unique_lines))
                 .unwrap_or(0),
         };
+        let measured = measurement.map(ReviewedPair::binding);
         self.chosen.insert(file, Chosen { link, measured });
         true
     }
