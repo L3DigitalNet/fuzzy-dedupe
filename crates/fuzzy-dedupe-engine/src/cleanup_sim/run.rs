@@ -512,6 +512,8 @@ impl<'w> Run<'w> {
     fn step(&mut self, index: usize) -> Result<bool, Abort> {
         self.set(index, PlanItemStatus::Validating, None)?;
         let binding = self.bindings[index];
+        #[cfg(test)]
+        super::seam::fire(super::seam::Point::Checking(binding.target), self.scan);
         let script = &self.script;
         // The check and the simulated move happen in this one call, under
         // the board's lock: no review change can fall between them. The
@@ -521,7 +523,11 @@ impl<'w> Run<'w> {
             .worker
             .validation
             .validate_and_commit(|published| {
-                verify(&published.view, &binding).map(|()| script.outcome(binding.target))
+                verify(&published.view, &binding).map(|()| {
+                    #[cfg(test)]
+                    super::seam::fire(super::seam::Point::Committed(binding.target), binding.scan);
+                    script.outcome(binding.target)
+                })
             })
             .map(|(_, verdict)| verdict);
         let outcome = match verdict {
@@ -812,6 +818,234 @@ mod tests {
         assert_eq!(
             verify(&rules, &binding()),
             Err(PlanItemReason::EvidenceChanged)
+        );
+    }
+}
+
+/// The run-level half of the board's ordering guarantee: a review change
+/// lands at every point where the board's lock is released during a run,
+/// which is everywhere a real one could land. These need the `seam`
+/// points, so they live here rather than with the facade tests in
+/// `tests/cleanup_sim.rs`.
+#[cfg(test)]
+mod atomicity {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use fuzzy_dedupe_domain::{
+        FileId, PlanItem, PlanItemReason, PlanItemStatus, PlanRevision, QueueOrigin, ScanId,
+    };
+
+    use crate::cleanup_sim::CleanupEvent;
+    use crate::cleanup_sim::seam::{self, Point};
+    use crate::fixtures::{self, DEFAULT_SEED, ScenarioKind, SeededDecision};
+    use crate::service::{
+        BuildCleanupPlan, Engine, EngineConfig, EngineEvent, EngineRequest, ExecuteApprovedPlan,
+        Origin, ReviewCommand, ReviewStatus,
+    };
+
+    /// A scan ID no other test uses: the hook is process-wide.
+    const SCAN: ScanId = ScanId::new(9_301);
+
+    /// Outer bound on any wait, so a hung run fails instead of hanging the
+    /// suite; a passing run takes microseconds.
+    const HANG_GUARD: Duration = Duration::from_mins(1);
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Clears the hook when the test ends, even on panic.
+    struct Hooked {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Hooked {
+        fn drop(&mut self) {
+            seam::install(None);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Adversary {
+        /// The item the run is checking and has not committed.
+        checking: Option<FileId>,
+        /// Items unqueued while the run was checking them, before their
+        /// commit.
+        unqueued_mid_check: BTreeSet<FileId>,
+        /// Items committed after a change that unqueued them had landed.
+        stale_commits: Vec<FileId>,
+        /// Set by the first commit; the next release unqueues `follower`.
+        follow_up: bool,
+        follower: Option<FileId>,
+        follower_unqueued: bool,
+    }
+
+    fn replay(engine: &mut Engine, seeds: &[SeededDecision]) {
+        for seed in seeds {
+            let command = match *seed {
+                SeededDecision::Kept(file) => ReviewCommand::MarkKept { file, kept: true },
+                SeededDecision::Protect(file) => ReviewCommand::ProtectFile {
+                    file,
+                    protected: true,
+                },
+                SeededDecision::MakeReference(file) => ReviewCommand::MakeReference { file },
+                SeededDecision::Queue { file, counterpart } => {
+                    let queue = ReviewCommand::RequestQueue {
+                        file,
+                        counterpart,
+                        origin: QueueOrigin::Checkbox,
+                        reviewed: None,
+                    };
+                    if matches!(
+                        engine.review(queue.clone()).status,
+                        ReviewStatus::NeedsReview { .. }
+                    ) {
+                        engine.review(ReviewCommand::AcknowledgeUniqueText {
+                            file,
+                            counterpart,
+                            reviewed: None,
+                        });
+                    } else {
+                        continue;
+                    }
+                    queue
+                }
+            };
+            let status = engine.review(command).status;
+            assert!(
+                !matches!(status, ReviewStatus::Refused { .. }),
+                "seed {seed:?}: {status:?}"
+            );
+        }
+    }
+
+    /// Drains until `plan`'s run ends; returns its item changes.
+    fn collect_run(engine: &mut Engine, plan: PlanRevision) -> Vec<PlanItem> {
+        let deadline = Instant::now() + HANG_GUARD;
+        let mut changes = Vec::new();
+        loop {
+            for event in engine.drain_events(64) {
+                match event {
+                    EngineEvent::Cleanup {
+                        plan: p,
+                        event: CleanupEvent::ItemChanged(item),
+                    } if p == plan => changes.push(item),
+                    EngineEvent::Cleanup {
+                        plan: p,
+                        event: CleanupEvent::RunEnded { .. },
+                    } if p == plan => return changes,
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline, "{plan:?} never ended");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The adversary unqueues an item at every board release that falls
+    /// while the run checks that item, that is between its `Validating`
+    /// and its commit. Committing in the same critical section as the
+    /// check leaves no such release, so every item that moves was
+    /// authorized by the view current at its commit. A read-then-commit
+    /// step (the published view read in one lock, the move committed in
+    /// another) releases the lock in between: the unqueue lands there and
+    /// the stale verdict still moves the file, which `stale_commits`
+    /// records. The first release after a commit unqueues the next item,
+    /// which the run must then see and stop at, so the check is never
+    /// skipped either.
+    #[test]
+    fn cleanup_a_review_change_between_check_and_commit_is_impossible() {
+        let _hooked = Hooked {
+            _serial: seam::serial(),
+        };
+        let mut engine = Engine::new(EngineConfig::default()).expect("engine starts");
+        let scenario = fixtures::build(ScenarioKind::Design, SCAN, DEFAULT_SEED).expect("design");
+        engine
+            .adopt_scenario(Arc::new(scenario.clone()))
+            .expect("fresh scan ID");
+        replay(&mut engine, &scenario.seeded_decisions);
+
+        let plan = match engine.submit(EngineRequest::BuildCleanupPlan(BuildCleanupPlan {
+            scan: SCAN,
+        })) {
+            Ok(Origin::Plan(plan)) => plan,
+            other => panic!("BuildCleanupPlan admitted as {other:?}"),
+        };
+        let queue = engine
+            .validation()
+            .current()
+            .expect("the plan's view")
+            .view
+            .queue
+            .clone();
+        assert!(queue.len() >= 2, "design queues several files");
+        let (first, second) = (queue[0].target, queue[1].target);
+
+        let adversary = Arc::new(Mutex::new(Adversary {
+            follower: Some(second),
+            ..Adversary::default()
+        }));
+        let (state, board) = (Arc::clone(&adversary), engine.validation().clone());
+        let unqueue =
+            move |file: FileId| board.amend(|view| view.queue.retain(|q| q.target != file));
+        seam::install(Some(Arc::new(move |point, scan| {
+            if scan != SCAN {
+                return;
+            }
+            let mut state = lock(&state);
+            match point {
+                Point::Checking(file) => state.checking = Some(file),
+                Point::Committed(file) => {
+                    if state.unqueued_mid_check.contains(&file) {
+                        state.stale_commits.push(file);
+                    }
+                    state.checking = None;
+                    state.follow_up = true;
+                }
+                Point::BoardReleased => {
+                    if let Some(file) = state.checking.take() {
+                        state.unqueued_mid_check.insert(file);
+                        unqueue(file);
+                    } else if std::mem::take(&mut state.follow_up)
+                        && let Some(file) = state.follower.take()
+                    {
+                        state.follower_unqueued = true;
+                        unqueue(file);
+                    }
+                }
+            }
+        })));
+
+        assert_eq!(
+            engine.submit(EngineRequest::ExecuteApprovedPlan(ExecuteApprovedPlan {
+                plan
+            })),
+            Ok(Origin::Plan(plan))
+        );
+        let changes = collect_run(&mut engine, plan);
+        let state = lock(&adversary);
+        assert_eq!(
+            state.stale_commits,
+            [],
+            "a move was committed after a review change unqueued it"
+        );
+        let last = |file: FileId| changes.iter().rev().find(|c| c.target == file).copied();
+        assert_eq!(
+            last(first).map(|i| i.status),
+            Some(PlanItemStatus::Succeeded),
+            "{changes:?}"
+        );
+        assert!(state.follower_unqueued, "the follow-up change landed");
+        let stopped = last(second).expect("the second item was reached");
+        assert_eq!(
+            (stopped.status, stopped.reason),
+            (
+                PlanItemStatus::Stopped,
+                Some(PlanItemReason::EvidenceChanged)
+            ),
+            "a change landing after a commit is seen by the next check"
         );
     }
 }

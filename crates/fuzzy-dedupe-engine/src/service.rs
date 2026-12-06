@@ -398,7 +398,15 @@ impl ValidationBoard {
     /// move; that is [`ValidationBoard::validate_and_commit`]'s job.
     #[must_use]
     pub fn current(&self) -> Option<PublishedValidation> {
-        lock(&self.0).current.clone()
+        let current = lock(&self.0).current.clone();
+        #[cfg(test)]
+        if let Some(published) = &current {
+            crate::cleanup_sim::seam::fire(
+                crate::cleanup_sim::seam::Point::BoardReleased,
+                published.view.scan,
+            );
+        }
+        current
     }
 
     /// Runs `commit` against the current view while no review change can be
@@ -413,7 +421,32 @@ impl ValidationBoard {
     ) -> Option<(u64, R)> {
         let inner = lock(&self.0);
         let published = inner.current.as_ref()?;
-        Some((published.revision, commit(published)))
+        #[cfg(test)]
+        let scan = published.view.scan;
+        let result = (published.revision, commit(published));
+        drop(inner);
+        #[cfg(test)]
+        crate::cleanup_sim::seam::fire(crate::cleanup_sim::seam::Point::BoardReleased, scan);
+        Some(result)
+    }
+
+    /// Publishes the current view changed by `change`, as a review command
+    /// would, without the review service: the cleanup run tests land a
+    /// change at an exact point with it. Does nothing when no view is
+    /// published.
+    #[cfg(test)]
+    pub(crate) fn amend(&self, change: impl FnOnce(&mut ValidationView)) {
+        let mut inner = lock(&self.0);
+        let Some(current) = inner.current.as_ref() else {
+            return;
+        };
+        let mut view = (*current.view).clone();
+        change(&mut view);
+        inner.revision += 1;
+        inner.current = Some(PublishedValidation {
+            revision: inner.revision,
+            view: Arc::new(view),
+        });
     }
 
     /// Applies a review change and publishes its resulting view in one
