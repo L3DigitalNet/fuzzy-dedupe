@@ -459,7 +459,10 @@ impl<'w> Run<'w> {
     /// Runs the plan to its end and reports it. Returns `false` once the
     /// engine is gone.
     fn execute(mut self) -> bool {
-        let revisable = match self.steps().and_then(|()| self.settle()) {
+        let revisable = match self
+            .steps()
+            .and_then(|revisable| Ok(self.settle()? && revisable))
+        {
             Ok(revisable) => revisable,
             Err(Abort::EngineGone) => return false,
             Err(Abort::Illegal) => false,
@@ -468,18 +471,23 @@ impl<'w> Run<'w> {
     }
 
     /// Confirms every planned item, then moves them in order until one stops
-    /// the run.
-    fn steps(&mut self) -> Result<(), Abort> {
+    /// the run. Returns whether the items left over may be offered again as
+    /// a revised plan.
+    fn steps(&mut self) -> Result<bool, Abort> {
         // The run-level check: a plan for a scan the review service no
-        // longer holds has nothing to revalidate against. Nothing is
-        // confirmed and nothing moves.
+        // longer holds (or with no view published at all) has nothing to
+        // revalidate against. Nothing is confirmed, nothing moves, and the
+        // run ends without a revised plan: re-offering the same items under
+        // a new revision would fail this same check on every execution, an
+        // endless loop of plans that can never run. The app builds a fresh
+        // plan from the scan it now reviews instead.
         let scan = self.scan;
         let same_scan = self
             .worker
             .validation
             .validate_and_commit(|published| published.view.scan == scan);
         if same_scan.is_none_or(|(_, same)| !same) {
-            return Ok(());
+            return Ok(false);
         }
         for index in 0..self.items.len() {
             if self.items[index].status == PlanItemStatus::Planned {
@@ -491,13 +499,13 @@ impl<'w> Run<'w> {
                 continue;
             }
             if self.should_stop() {
-                return Ok(());
+                return Ok(true);
             }
             if !self.step(index)? {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Re-checks and moves one item. Returns whether the run continues.

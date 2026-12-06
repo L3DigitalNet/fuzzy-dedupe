@@ -64,9 +64,10 @@ pub enum CleanupEvent {
     /// The run ended, or a stop withdrew a plan before it ran. After a stop,
     /// a change, a failure or an uncertain outcome, `revised` holds the
     /// remaining items under a new revision for re-confirmation; it is
-    /// `None` when no item is left to confirm, or when a newer plan
-    /// superseded this one. `report` backs the finished summary and Show
-    /// journal.
+    /// `None` when no item is left to confirm, when a newer plan superseded
+    /// this one, or when the review service no longer holds the plan's scan
+    /// (the run then changed no item, and every item is reported as it was
+    /// built). `report` backs the finished summary and Show journal.
     RunEnded {
         revised: Option<Arc<CleanupPlan>>,
         report: Arc<RunReport>,

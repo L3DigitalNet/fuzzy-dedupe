@@ -594,6 +594,40 @@ mod cleanup_sim {
         design.expect_refused(unknown);
     }
 
+    // ── A plan for a scan the review service no longer holds ─────────────
+
+    #[test]
+    fn a_plan_for_a_replaced_scan_ends_without_a_revised_plan() {
+        let mut design = adopt(ScenarioKind::Design);
+        let built = design.build();
+        // A newer scan replaces the plan's scan in the review service; the
+        // plan stays the live one, so its execution is admitted.
+        let newer = design.engine.reserve_scan_id();
+        let scenario =
+            fixtures::build(ScenarioKind::Design, newer, DEFAULT_SEED).expect("fixture builds");
+        design
+            .engine
+            .adopt_scenario(Arc::new(scenario))
+            .expect("fresh scan ID");
+        let run = design.execute(built.revision);
+
+        assert!(
+            run.changes.is_empty(),
+            "nothing confirmed: {:?}",
+            run.changes
+        );
+        assert_eq!(run.report.items, built.items, "every item as built");
+        // A revised plan would carry the same items under a new revision
+        // and fail the same scan check on every execution.
+        assert!(
+            run.revised.is_none(),
+            "the same items were offered again: {:?}",
+            run.revised
+        );
+        design.submit_execute(built.revision);
+        design.expect_refused(built.revision);
+    }
+
     // ── ERR-001 and ERR-003: stop before a change, stop after a failure ──
 
     #[test]
