@@ -26,7 +26,8 @@
 //!
 //! Cross-file contract with `fuzzy-dedupe-platform/src/log_retention.rs`:
 //! the roller's prefix, suffix and daily UTC rotation must produce
-//! [`log_file_name`] exactly, and expiry must be given the date in the same
+//! [`log_file_name`](fuzzy_dedupe_platform::log_retention::log_file_name)
+//! exactly, and expiry must be given the date in the same
 //! UTC time base ([`LogDate::today_utc`]). Any other naming makes every log
 //! "not ours" to the expiry, so logs would silently never expire;
 //! `tests/shell.rs` pins the file name.
