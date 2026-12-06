@@ -548,6 +548,16 @@ mod cleanup_sim {
         let mut design = adopt(ScenarioKind::Design);
         let built = design.build();
         assert_eq!(built.items.len(), 3, "design queues three files");
+        // A plan the engine never issued is refused while a fresh plan
+        // exists, the one state in which a service that ignored the
+        // revision would execute something. After a completed run every
+        // execution is refused, so checking there would prove nothing.
+        let unknown = PlanRevision::new(built.revision.get() + 9_999);
+        design.submit_execute(unknown);
+        design.expect_refused(unknown);
+        // The refusal left the fresh plan's authorization untouched: it
+        // executes below, exactly once.
+        //
         // The second submission arrives once the run has visibly started,
         // so a service that admitted it would run the plan a second time
         // rather than coalesce the two.
@@ -588,10 +598,6 @@ mod cleanup_sim {
         // After the run, the same authorization stays spent.
         design.submit_execute(built.revision);
         design.expect_refused(built.revision);
-        // A plan the engine never issued is refused too.
-        let unknown = PlanRevision::new(9_999);
-        design.submit_execute(unknown);
-        design.expect_refused(unknown);
     }
 
     // ── A plan for a scan the review service no longer holds ─────────────
