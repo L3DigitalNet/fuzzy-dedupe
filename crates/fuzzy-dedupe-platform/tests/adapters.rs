@@ -415,7 +415,11 @@ mod adapters {
         true
     }
 
-    const DEADLINE: Duration = Duration::from_secs(10);
+    /// Hang guard only: every wait below is decided by an event (a flag, a
+    /// channel message, a result), and this bound just turns a hang into a
+    /// failure. Generous so a loaded CI worker never trips it (spec §11.9:
+    /// CI does not gate on performance).
+    const DEADLINE: Duration = Duration::from_secs(30);
 
     fn poll_open(handle: &mut OpenHandle) -> Result<(), OpenError> {
         let deadline = Instant::now() + DEADLINE;
@@ -603,17 +607,33 @@ mod adapters {
             move || flag.store(true, Ordering::SeqCst),
         );
 
-        let started = Instant::now();
-        for _ in 0..10 {
-            assert!(
-                handle.poll().is_none(),
-                "no result while the dialog is open"
-            );
-        }
-        // Ten polls against a blocked worker return at once; a blocking
-        // poll would hang here until the release below, which never comes
-        // first.
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Ten polls against a worker held inside its dialog. The release
+        // below is sent only after they all returned, so a blocking poll
+        // would never return at all: the polls run on a helper thread, and
+        // such a regression fails at the hang guard instead of hanging the
+        // test. No elapsed-time bound decides the test, so worker load
+        // cannot fail it.
+        let (done, all_polled) = mpsc::channel::<()>();
+        let poller = std::thread::spawn(move || {
+            for _ in 0..10 {
+                assert!(
+                    handle.poll().is_none(),
+                    "no result while the dialog is open"
+                );
+            }
+            let _ = done.send(());
+            handle
+        });
+        let waited = all_polled.recv_timeout(DEADLINE);
+        assert!(
+            !matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)),
+            "polling a handle whose worker is blocked never blocks"
+        );
+        // A failed assertion on the poller ends it before it sends, which
+        // disconnects the channel at once; the join then reports it.
+        let mut handle = poller
+            .join()
+            .expect("poller thread: no result while the dialog is open");
         assert!(!notified.load(Ordering::SeqCst));
 
         release.send(()).expect("release worker");
