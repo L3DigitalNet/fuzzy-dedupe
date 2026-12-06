@@ -21,12 +21,19 @@
 //!
 //! A refused plan request. The engine admits nothing then, so the phase
 //! stays where it was; the dispatcher records the refusal in
-//! `OperationState::plan_refused`, and while it is set (outside a run) the
+//! `OperationState::refused`, and while it is set (outside a run) the
 //! popup says the plan was not built and why, never "Building…". Asking
 //! again is the user's Try again, offered only where it can succeed (Busy,
 //! a scan not yet installed). Rejected: asking again by itself on every
 //! frame while Busy, which would hammer a full queue at the frame rate and
 //! needs a back-off this popup has no clock for.
+//!
+//! A refused confirmation. The same record names the revision whose
+//! `ExecuteApprovedPlan` was refused; the plan stays in Review (or Stopped)
+//! and the popup says the run did not start and why, since the status bar
+//! sits behind this modal popup. The confirm button is offered again for
+//! that revision when asking again can succeed (see `View::confirm_button`),
+//! instead of staying disabled until the popup is reopened.
 //!
 //! Visibility across runs. A run that stops reports its items in
 //! `RunReport`, but the revised plan that `OperationState` then holds keeps
@@ -52,7 +59,9 @@ use fuzzy_dedupe_engine::service::{
 };
 
 use crate::presentation::commands::{self, UiIntent};
-use crate::presentation::state::{CleanupPhase, OperationState, QueueState, ScanState};
+use crate::presentation::state::{
+    CleanupPhase, CleanupRefusal, OperationState, QueueState, RefusedRequest, ScanState,
+};
 use crate::ui::dialogs::{DialogCx, DialogResponse};
 use crate::ui::theme::{self, CompactStyle, Palette, Token};
 use crate::ui::widgets::dialog_host;
@@ -69,7 +78,9 @@ pub struct Draft {
     /// disabled for it even before `ExecuteApprovedPlan` is dispatched and
     /// the phase turns to Running, so a second click in the same frame, or
     /// the frame before dispatch, cannot submit again (single flight). A
-    /// revised plan has a new revision and needs its own confirmation.
+    /// revised plan has a new revision and needs its own confirmation, and
+    /// a recorded refusal of this revision lifts the block (see
+    /// [`execute_refusal`]).
     submitted: Option<PlanRevision>,
     /// Every run report seen while open, oldest first (see the module docs).
     runs: Vec<Arc<RunReport>>,
@@ -145,6 +156,7 @@ const STOP_RULE: &str = "If a file or its kept copy changed since the scan, clea
                          it and asks you to confirm the rest.";
 const NO_PERMANENT_DELETE: &str =
     "No permanent-delete fallback. Space is not reclaimed until Trash is emptied.";
+const RUN_NOT_STARTED: &str = "The move to Trash did not start; nothing was moved.";
 const NEVER_DELETES: &str =
     "Fuzzy DeDupe never deletes permanently. This file will be left in place.";
 
@@ -165,6 +177,9 @@ pub fn show(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResp
         view.refused(ui, err);
         view.send(cx);
         return DialogResponse::KeepOpen;
+    }
+    if let Some(err) = execute_refusal(view.op) {
+        view.not_started(ui, err);
     }
     match view.op.phase {
         CleanupPhase::Idle | CleanupPhase::Building => view.preparing(ui),
@@ -277,7 +292,35 @@ fn rows_for_pass(ui: &Ui, draft: &mut Draft, op: &OperationState) -> Arc<[PlanIt
 /// says so instead.
 fn refusal(op: &OperationState, scan: &ScanState) -> Option<SubmitError> {
     let running = matches!(op.phase, CleanupPhase::Running | CleanupPhase::Stopping);
-    op.plan_refused.filter(|_| !running && scan.scan.is_some())
+    match op.refused {
+        Some(CleanupRefusal {
+            request: RefusedRequest::Plan,
+            error,
+        }) if !running && scan.scan.is_some() => Some(error),
+        _ => None,
+    }
+}
+
+/// Why the engine refused to run the plan the popup now offers to confirm.
+///
+/// Only a refusal of the current revision, while it still awaits
+/// confirmation, counts: a revised plan is a new confirmation, and once a
+/// run is admitted the record is cleared by the dispatcher.
+///
+/// Invariant the confirm button relies on: while this is `Some`, no
+/// `ExecuteApprovedPlan` for the revision is in flight. A click's intent is
+/// dispatched later in the same frame (`app.rs` draws, then dispatches),
+/// and `commands::settle_submit` then either clears the record (admitted)
+/// or replaces it (refused again), so a record never outlives an answer.
+fn execute_refusal(op: &OperationState) -> Option<SubmitError> {
+    let awaiting = matches!(op.phase, CleanupPhase::Review | CleanupPhase::Stopped);
+    match op.refused {
+        Some(CleanupRefusal {
+            request: RefusedRequest::Execute(plan),
+            error,
+        }) if awaiting && !op.authorized && op.revision == Some(plan) => Some(error),
+        _ => None,
+    }
 }
 
 /// Whether asking again can succeed: a full queue drains, and a scan the
@@ -452,6 +495,16 @@ impl View<'_> {
     fn refused(&self, ui: &mut Ui, err: SubmitError) {
         self.summary(ui, "The cleanup plan was not built.");
         self.supporting(ui, commands::submit_error_text(err));
+    }
+
+    /// The engine refused the confirmed run: shown above the plan, which
+    /// stays offered for confirmation.
+    fn not_started(&self, ui: &mut Ui, err: SubmitError) {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.summary(ui, RUN_NOT_STARTED);
+            self.supporting(ui, commands::submit_error_text(err));
+        });
     }
 
     fn review(&self, ui: &mut Ui) {
@@ -1127,8 +1180,15 @@ impl View<'_> {
     }
 
     /// "Move N files to Trash": enabled only for an unconfirmed plan with
-    /// something to move that this popup has not already submitted. While a
-    /// run is in progress it reads "Moving…" and stays disabled.
+    /// something to move that this popup has not already submitted, or whose
+    /// submission the engine refused for a reason that can pass (Busy). While
+    /// a run is in progress it reads "Moving…" and stays disabled.
+    ///
+    /// Re-enabling after a refusal keeps single flight: [`execute_refusal`]
+    /// is `Some` only when no request for the revision is in flight, and the
+    /// engine itself starts a revision at most once, answering a repeat with
+    /// `ExecutionRefused`. A refusal that cannot pass (a stopped engine)
+    /// keeps the button disabled whatever this popup submitted.
     fn confirm_button(&self, ui: &mut Ui, draft: &mut Draft) {
         let op = self.op;
         let count = op.confirmed_count();
@@ -1142,7 +1202,7 @@ impl View<'_> {
             && !op.authorized
             && count > 0
             && op.revision.is_some()
-            && draft.submitted != op.revision;
+            && execute_refusal(op).map_or(draft.submitted != op.revision, retryable);
         let button = egui::Button::new(self.text(label, CompactStyle::ControlLabel, Token::White))
             .fill(self.palette.color(Token::Red))
             .min_size(Vec2::new(0.0, 30.0));

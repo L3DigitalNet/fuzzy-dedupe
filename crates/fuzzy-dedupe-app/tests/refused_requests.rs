@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Requests the engine refuses (ledger 15): what Review cleanup shows when
-//! its plan request is not admitted, and that a refused Start scan leaves
-//! the current review's decisions alone.
+//! its plan request or its confirmed run is not admitted, and that a
+//! refused Start scan leaves the current review's decisions alone.
 //!
 //! The rig runs the app's frame order over its public seams, as
 //! `cleanup_dialog.rs` does: drain engine events into `events::apply`, poll
@@ -23,7 +23,7 @@ mod refused_requests {
     use egui::Vec2;
     use egui::accesskit::Role;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use fuzzy_dedupe_app::app::adopt_scenario;
     use fuzzy_dedupe_app::presentation::commands::{self, IntentQueue, Services, UiIntent};
     use fuzzy_dedupe_app::presentation::events;
@@ -32,9 +32,11 @@ mod refused_requests {
     };
     use fuzzy_dedupe_app::ui::widgets::dialog_host;
     use fuzzy_dedupe_app::ui::{glyphs, theme};
-    use fuzzy_dedupe_domain::{MemberDecision, ScanFolder, ScanSetup};
+    use fuzzy_dedupe_domain::{MemberDecision, PlanRevision, ScanFolder, ScanSetup};
     use fuzzy_dedupe_engine::fixtures::ScenarioKind;
-    use fuzzy_dedupe_engine::service::{Engine, EngineConfig, SubmitError};
+    use fuzzy_dedupe_engine::service::{
+        Engine, EngineConfig, EngineRequest, ExecuteApprovedPlan, SubmitError,
+    };
     use fuzzy_dedupe_platform::dirs::AppDirs;
     use fuzzy_dedupe_platform::open::{Location, OpenHandle, Opener};
     use fuzzy_dedupe_platform::picker::{FolderPicker, PickHandle, PickOutcome, PickRequest};
@@ -46,6 +48,9 @@ mod refused_requests {
     const TIMEOUT: Duration = Duration::from_secs(30);
     const BUILDING: &str = "Building the cleanup plan…";
     const NOT_BUILT: &str = "The cleanup plan was not built.";
+    const NOT_STARTED: &str = "The move to Trash did not start; nothing was moved.";
+    /// The design scenario's plan: three targets, none blocked.
+    const CONFIRM: &str = "Move 3 files to Trash";
 
     struct NoOpener;
 
@@ -70,6 +75,8 @@ mod refused_requests {
         intents: IntentQueue,
         /// The answer every submitting intent gets instead of the engine's.
         refuse: Option<SubmitError>,
+        /// Every `ExecuteApprovedPlan` that reached the engine, in order.
+        executed: Vec<PlanRevision>,
         /// The harness runs a frame while it is built, before the theme is
         /// installed; the rig draws nothing until then.
         ready: bool,
@@ -104,13 +111,21 @@ mod refused_requests {
                                 &mut followups,
                             );
                         }
-                        _ => commands::dispatch(
-                            intent,
-                            &mut self.state,
-                            &mut self.services,
-                            &ctx,
-                            &mut followups,
-                        ),
+                        _ => {
+                            if let Some(EngineRequest::ExecuteApprovedPlan(ExecuteApprovedPlan {
+                                plan,
+                            })) = intent.engine_request()
+                            {
+                                self.executed.push(plan);
+                            }
+                            commands::dispatch(
+                                intent,
+                                &mut self.state,
+                                &mut self.services,
+                                &ctx,
+                                &mut followups,
+                            );
+                        }
                     }
                 }
                 intents = followups.drain();
@@ -143,6 +158,7 @@ mod refused_requests {
             services,
             intents: IntentQueue::default(),
             refuse: None,
+            executed: Vec::new(),
             ready: false,
         };
         let mut harness = Harness::builder()
@@ -200,7 +216,7 @@ mod refused_requests {
         // The frame that dispatches the admitted request ends Building: the
         // plan can only be applied by a later frame's event drain.
         step_until(&mut h, "the admitted request", |s| {
-            s.operation.plan_refused.is_none()
+            s.operation.refused.is_none()
         });
         assert_eq!(h.state().state.operation.phase, CleanupPhase::Building);
         step_until(&mut h, "the plan", |s| {
@@ -296,6 +312,93 @@ mod refused_requests {
                 .is_none(),
             "asking a stopped engine again cannot succeed"
         );
+        h.get_by_role_and_label(Role::Button, "Cancel");
+    }
+
+    fn confirm_enabled(h: &Popup) -> bool {
+        h.query_by_role_and_label(Role::Button, CONFIRM)
+            .is_some_and(|b| !b.accesskit_node().is_disabled())
+    }
+
+    /// Opens Review cleanup on an admitting engine and waits for its plan.
+    fn review_plan(h: &mut Popup) -> PlanRevision {
+        open(h, DialogKind::Cleanup);
+        step_until(h, "the plan", |s| s.operation.phase == CleanupPhase::Review);
+        h.run();
+        assert!(confirm_enabled(h), "the plan is offered for confirmation");
+        h.state().state.operation.revision.expect("a plan")
+    }
+
+    #[test]
+    fn refused_requests_a_refused_run_says_so_and_confirm_runs_it_once() {
+        let mut h = launch("execute-busy");
+        let plan = review_plan(&mut h);
+
+        h.state_mut().refuse = Some(SubmitError::Busy);
+        h.get_by_role_and_label(Role::Button, CONFIRM)
+            .click_accesskit();
+        h.run();
+        // The popup is modal, so the status bar's copy of the reason sits
+        // behind it: the popup itself must say nothing started, and why.
+        h.get_by_label(NOT_STARTED);
+        h.get_by_label(commands::submit_error_text(SubmitError::Busy));
+        assert_eq!(h.state().state.operation.phase, CleanupPhase::Review);
+        assert!(h.state().executed.is_empty(), "nothing reached the engine");
+        assert!(
+            confirm_enabled(&h),
+            "a Busy refusal can pass, so the plan can be confirmed again"
+        );
+
+        // The queue drained: confirming again starts the run, once.
+        h.state_mut().refuse = None;
+        h.get_by_role_and_label(Role::Button, CONFIRM)
+            .click_accesskit();
+        h.step();
+        assert_eq!(h.state().executed, [plan], "one admitted submission");
+        assert!(h.state().state.operation.refused.is_none());
+        // The frame that dispatched the click drew the popup before the
+        // answer; the next frame draws what the answer left.
+        h.step();
+        assert!(
+            h.query_by_label(NOT_STARTED).is_none(),
+            "the refusal is not shown over the admitted run"
+        );
+        // A further press while the run is admitted reaches nothing: a
+        // button still labelled for the plan is disabled; once the phase is
+        // Running it reads "Moving…", and the simulated run may already
+        // have ended and removed it.
+        if let Some(again) = h.query_by_role_and_label(Role::Button, CONFIRM) {
+            assert!(again.accesskit_node().is_disabled(), "single flight");
+            again.click_accesskit();
+        }
+        step_until(&mut h, "the run's end", |s| {
+            s.operation.phase == CleanupPhase::Finished
+        });
+        h.run();
+        assert_eq!(h.state().executed, [plan], "the run started exactly once");
+        assert_ne!(
+            h.state().state.status.as_ref().map(|m| m.text.as_str()),
+            Some("That plan was already run or replaced; nothing was moved."),
+            "the engine never saw a second confirmation"
+        );
+    }
+
+    #[test]
+    fn refused_requests_a_stopped_engine_leaves_no_enabled_confirm() {
+        let mut h = launch("execute-stopped");
+        review_plan(&mut h);
+
+        h.state_mut().refuse = Some(SubmitError::Stopped);
+        h.get_by_role_and_label(Role::Button, CONFIRM)
+            .click_accesskit();
+        h.run();
+        h.get_by_label(NOT_STARTED);
+        h.get_by_label(commands::submit_error_text(SubmitError::Stopped));
+        assert!(
+            !confirm_enabled(&h),
+            "confirming again with a stopped engine cannot succeed"
+        );
+        assert!(h.state().executed.is_empty());
         h.get_by_role_and_label(Role::Button, "Cancel");
     }
 }

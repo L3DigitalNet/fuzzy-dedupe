@@ -24,7 +24,8 @@ use fuzzy_dedupe_domain::{
 };
 use fuzzy_dedupe_engine::compare::ComparisonRequest;
 use fuzzy_dedupe_engine::service::{
-    Engine, EngineRequest, Origin, ReviewCommand, ReviewStatus, StartScan, SubmitError,
+    Engine, EngineRequest, ExecuteApprovedPlan, Origin, ReviewCommand, ReviewStatus, StartScan,
+    SubmitError,
 };
 use fuzzy_dedupe_platform::dirs::AppDirs;
 use fuzzy_dedupe_platform::open::{Location, OpenHandle, Opener};
@@ -32,8 +33,9 @@ use fuzzy_dedupe_platform::picker::{FolderPicker, PickHandle, PickOutcome, PickR
 
 use crate::presentation::events;
 use crate::presentation::state::{
-    ComparePair, DialogKind, DialogSubject, Invoker, MenuKind, PickedFolder, PresentationState,
-    RowId, Severity, StatusMessage, ThemeOverride, UniqueTextSubject, WorkspaceState,
+    CleanupRefusal, ComparePair, DialogKind, DialogSubject, Invoker, MenuKind, PickedFolder,
+    PresentationState, RefusedRequest, RowId, Severity, StatusMessage, ThemeOverride,
+    UniqueTextSubject, WorkspaceState,
 };
 use crate::ui::widgets::dialog_host;
 
@@ -375,7 +377,7 @@ pub fn dispatch(
                 // A refusal belongs to one opening of Review cleanup: this
                 // opening asks again (or, during a run, shows the run), so
                 // the last opening's refusal must not be shown over it.
-                Ok(()) if kind == DialogKind::Cleanup => state.operation.plan_refused = None,
+                Ok(()) if kind == DialogKind::Cleanup => state.operation.refused = None,
                 Ok(()) => {}
                 Err(refused) => tracing::debug!(?kind, ?refused, "popup request refused"),
             }
@@ -582,8 +584,18 @@ pub fn settle_submit(
     let Some(request) = intent.engine_request() else {
         return;
     };
-    if matches!(request, EngineRequest::BuildCleanupPlan(_)) {
-        state.operation.plan_refused = answer.err();
+    // Review cleanup's two requests replace the last refusal with this
+    // answer's, so an admitted one clears it. Every other request leaves it:
+    // a refused Stop or comparison says nothing about the plan or its run.
+    let cleanup = match &request {
+        EngineRequest::BuildCleanupPlan(_) => Some(RefusedRequest::Plan),
+        EngineRequest::ExecuteApprovedPlan(ExecuteApprovedPlan { plan }) => {
+            Some(RefusedRequest::Execute(*plan))
+        }
+        _ => None,
+    };
+    if let Some(request) = cleanup {
+        state.operation.refused = answer.err().map(|error| CleanupRefusal { request, error });
     }
     match answer {
         Ok(origin) => {
@@ -608,7 +620,7 @@ pub fn settle_submit(
 }
 
 /// The status-bar wording for a refused request, which Review cleanup also
-/// shows inside the popup for a refused plan.
+/// shows inside the popup for a refused plan or confirmation.
 #[must_use]
 pub const fn submit_error_text(err: SubmitError) -> &'static str {
     match err {

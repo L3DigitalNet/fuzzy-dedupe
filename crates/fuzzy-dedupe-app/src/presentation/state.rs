@@ -716,7 +716,7 @@ pub struct ScanState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CleanupPhase {
     /// No plan admitted yet. A refused request leaves whatever phase was
-    /// current; [`OperationState::plan_refused`] records the refusal.
+    /// current; [`OperationState::refused`] records the refusal.
     #[default]
     Idle,
     /// `BuildCleanupPlan` admitted; waiting for `PlanBuilt`.
@@ -753,18 +753,38 @@ pub struct OperationState {
     /// The last ended run: final items, the per-item journal (Show journal)
     /// and, through [`RunReport::summary`], "N moved · N failed".
     pub report: Option<Arc<RunReport>>,
-    /// Why the engine refused the latest `BuildCleanupPlan`, until a later
-    /// one is admitted or Review cleanup opens again.
+    /// Which of Review cleanup's requests (`BuildCleanupPlan` or
+    /// `ExecuteApprovedPlan`) the engine refused last and why, until a later
+    /// one of the two is admitted or Review cleanup opens again.
     ///
-    /// Written only by `commands::dispatch`, the one place that sees the
-    /// submit result: a refusal changes no other field here, because the
+    /// Written only by `commands::settle_submit`, the one place that sees
+    /// the submit result: a refusal changes no other field here, because the
     /// engine admitted nothing, so [`Self::phase`] alone cannot tell "asked
     /// and refused" from "asked and waiting". Review cleanup reads it to say
-    /// the plan was not built instead of "Building the cleanup plan…".
-    /// Rejected: keeping it in the popup's draft, which is created by the
-    /// popup's `open` before the request it pushes is dispatched and never
-    /// sees the answer.
-    pub plan_refused: Option<SubmitError>,
+    /// the plan was not built instead of "Building the cleanup plan…", or
+    /// that a confirmed run did not start, and to offer the confirmation
+    /// again. Rejected: keeping it in the popup's draft, which is created by
+    /// the popup's `open` before the request it pushes is dispatched and
+    /// never sees the answer.
+    pub refused: Option<CleanupRefusal>,
+}
+
+/// One refused Review cleanup request ([`OperationState::refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanupRefusal {
+    pub request: RefusedRequest,
+    pub error: SubmitError,
+}
+
+/// The Review cleanup request a [`CleanupRefusal`] answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusedRequest {
+    /// `BuildCleanupPlan`: no plan was built.
+    Plan,
+    /// `ExecuteApprovedPlan` for this revision: the run did not start and
+    /// the plan is still unconfirmed in the engine, so confirming it again
+    /// can start it.
+    Execute(PlanRevision),
 }
 
 impl OperationState {
