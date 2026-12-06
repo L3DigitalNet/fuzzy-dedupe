@@ -27,6 +27,9 @@
 //! Stopped, UI check 11).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke, Ui, Vec2};
@@ -60,7 +63,14 @@ pub struct Draft {
     runs: Vec<Arc<RunReport>>,
     /// Show journal replaces the table with the per-item journal.
     journal: bool,
+    /// The merged table rows and what they were built for (see
+    /// [`rows_for_pass`]).
+    rows: Option<(RowsKey, Arc<[PlanItem]>)>,
 }
+
+/// The egui pass and the number of run reports a set of merged rows was
+/// built from.
+type RowsKey = (u64, usize);
 
 impl Default for Draft {
     fn default() -> Self {
@@ -69,6 +79,7 @@ impl Default for Draft {
             submitted: None,
             runs: Vec::new(),
             journal: false,
+            rows: None,
         }
     }
 }
@@ -132,7 +143,8 @@ pub fn show(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResp
     {
         draft.runs.push(Arc::clone(report));
     }
-    let view = View::new(ui, draft, cx);
+    let rows = rows_for_pass(ui, draft, cx.operation);
+    let view = View::new(ui, rows, cx);
     ui.spacing_mut().item_spacing.y = 12.0;
     match view.op.phase {
         CleanupPhase::Idle | CleanupPhase::Building => view.preparing(ui),
@@ -148,7 +160,8 @@ pub fn show(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResp
 /// host pins below the body. Returns [`DialogResponse::Close`] when Cancel
 /// or Close closed the popup.
 pub fn footer(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResponse {
-    let view = View::new(ui, draft, cx);
+    let rows = rows_for_pass(ui, draft, cx.operation);
+    let view = View::new(ui, rows, cx);
     let response = view.footer(ui, draft);
     view.send(cx);
     response
@@ -162,7 +175,7 @@ struct View<'a> {
     queue: &'a QueueState,
     palette: &'static Palette,
     /// Every item seen while the popup is open, newest state per file.
-    rows: Vec<PlanItem>,
+    rows: Arc<[PlanItem]>,
     out: RefCell<Vec<UiIntent>>,
 }
 
@@ -177,18 +190,61 @@ struct View<'a> {
 fn merged_rows(op: &OperationState, runs: &[Arc<RunReport>]) -> Vec<PlanItem> {
     let reports = runs.iter().flat_map(|r| r.items.iter());
     let ended = matches!(op.phase, CleanupPhase::Stopped | CleanupPhase::Finished);
-    let newer: Vec<&PlanItem> = if ended {
-        op.items.iter().chain(reports).collect()
+    if ended {
+        newest_per_key(op.items.iter().chain(reports), |item| item.target)
     } else {
-        reports.chain(&op.items).collect()
-    };
-    let mut rows: Vec<PlanItem> = Vec::new();
-    for item in newer {
-        match rows.iter_mut().find(|row| row.target == item.target) {
-            Some(row) => *row = *item,
-            None => rows.push(*item),
+        newest_per_key(reports.chain(&op.items), |item| item.target)
+    }
+}
+
+/// `items`, oldest first, reduced to one entry per `key`: the last item
+/// seen for a key, in the position where that key first appeared.
+///
+/// Linear in the number of items: an index from key to row position
+/// replaces a search of the rows. Rejected: finding each item's row by a
+/// scan of the rows built so far, which is quadratic and, run on every
+/// frame for a queue of 10,000 files, made on the order of 100 million
+/// comparisons a frame. Generic over the key only so a test can count the
+/// key comparisons this makes.
+fn newest_per_key<'a, T, K>(items: impl IntoIterator<Item = &'a T>, key: impl Fn(&T) -> K) -> Vec<T>
+where
+    T: Copy + 'a,
+    K: Hash + Eq,
+{
+    let mut rows: Vec<T> = Vec::new();
+    let mut position: HashMap<K, usize> = HashMap::new();
+    for item in items {
+        match position.entry(key(item)) {
+            Entry::Occupied(at) => rows[*at.get()] = *item,
+            Entry::Vacant(slot) => {
+                slot.insert(rows.len());
+                rows.push(*item);
+            }
         }
     }
+    rows
+}
+
+/// The merged rows for the current pass, built at most once per pass.
+///
+/// The body and the footer both read the rows, in the same pass and from
+/// the same `OperationState` (`DialogDraft::footer` runs after
+/// `DialogDraft::show`), so the footer reuses what the body built. The
+/// cache is keyed by the pass and by how many run reports the draft holds:
+/// the reports only grow, and the operation state cannot change inside a
+/// pass, so a hit is never stale. Any other pass, or a report recorded
+/// after the rows were built, rebuilds them. Rejected: keeping the rows
+/// across frames, which would need a change marker `OperationState` does
+/// not carry, so a missed change would show stale statuses.
+fn rows_for_pass(ui: &Ui, draft: &mut Draft, op: &OperationState) -> Arc<[PlanItem]> {
+    let key = (ui.ctx().cumulative_pass_nr(), draft.runs.len());
+    if let Some((built, rows)) = &draft.rows
+        && *built == key
+    {
+        return Arc::clone(rows);
+    }
+    let rows: Arc<[PlanItem]> = merged_rows(op, &draft.runs).into();
+    draft.rows = Some((key, Arc::clone(&rows)));
     rows
 }
 
@@ -237,14 +293,13 @@ fn status_color(palette: &Palette, status: DialogStatus) -> Color32 {
 }
 
 impl<'a> View<'a> {
-    fn new(ui: &Ui, draft: &Draft, cx: &DialogCx<'a>) -> Self {
-        let op: &OperationState = cx.operation;
+    fn new(ui: &Ui, rows: Arc<[PlanItem]>, cx: &DialogCx<'a>) -> Self {
         Self {
-            op,
+            op: cx.operation,
             scan: cx.scan,
             queue: cx.queue,
             palette: theme::palette(dialog_host::mode_of(ui.ctx())),
-            rows: merged_rows(op, &draft.runs),
+            rows,
             out: RefCell::new(Vec::new()),
         }
     }
@@ -543,7 +598,7 @@ impl View<'_> {
     /// it before reporting), so only the journal still shows it.
     fn outcome_notices(&self, ui: &mut Ui, runs: &[Arc<RunReport>]) {
         let mut lines = Vec::new();
-        for row in &self.rows {
+        for row in self.rows.iter() {
             let reason = row.reason.map_or("", reason_text);
             match row.status {
                 PlanItemStatus::Failed => lines.push(format!(
@@ -1207,5 +1262,203 @@ fn cell<const N: usize>(ui: &mut Ui, rect: Rect, lines: [RichText; N]) {
     ui.add_space(((rect.height() - height) / 2.0).max(0.0));
     for galley in galleys {
         ui.add(egui::Label::new(galley));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    use fuzzy_dedupe_domain::{FileId, PlanItem, PlanItemStatus, PlanRevision};
+    use fuzzy_dedupe_engine::cleanup_sim::RunReport;
+
+    use super::{Draft, merged_rows, newest_per_key, rows_for_pass};
+    use crate::presentation::state::{CleanupPhase, OperationState};
+
+    fn item(target: u64, status: PlanItemStatus) -> PlanItem {
+        PlanItem {
+            target: FileId::new(target),
+            counterpart: FileId::new(1_000 + target),
+            size_bytes: target,
+            status,
+            reason: None,
+        }
+    }
+
+    fn report(plan: u64, items: Vec<PlanItem>) -> Arc<RunReport> {
+        Arc::new(RunReport {
+            plan: PlanRevision::new(plan),
+            items,
+            journal: Vec::new(),
+        })
+    }
+
+    /// The merge as it was before it was indexed: each item replaces the
+    /// first row with its target, found by scanning the rows. The oracle
+    /// the indexed merge must agree with.
+    fn scanned_rows(op: &OperationState, runs: &[Arc<RunReport>]) -> Vec<PlanItem> {
+        let reports = runs.iter().flat_map(|r| r.items.iter());
+        let ended = matches!(op.phase, CleanupPhase::Stopped | CleanupPhase::Finished);
+        let newer: Vec<&PlanItem> = if ended {
+            op.items.iter().chain(reports).collect()
+        } else {
+            reports.chain(&op.items).collect()
+        };
+        let mut rows: Vec<PlanItem> = Vec::new();
+        for item in newer {
+            match rows.iter_mut().find(|row| row.target == item.target) {
+                Some(row) => *row = *item,
+                None => rows.push(*item),
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn merged_rows_match_the_scanning_merge_in_every_phase() {
+        use PlanItemStatus::{Failed, Planned, Stopped, Succeeded};
+        // Two runs and a live list that overlap on some targets and not
+        // others, with one target (3) in all three and one (9) only live,
+        // so both "first appearance" and "newest wins" are exercised.
+        let runs = [
+            report(
+                1,
+                vec![item(1, Succeeded), item(2, Failed), item(3, Stopped)],
+            ),
+            report(
+                2,
+                vec![item(3, Succeeded), item(4, Failed), item(1, Planned)],
+            ),
+        ];
+        let live = vec![
+            item(9, Planned),
+            item(3, Planned),
+            item(5, Planned),
+            item(4, Planned),
+        ];
+        for phase in [
+            CleanupPhase::Idle,
+            CleanupPhase::Building,
+            CleanupPhase::Review,
+            CleanupPhase::Running,
+            CleanupPhase::Stopping,
+            CleanupPhase::Stopped,
+            CleanupPhase::Finished,
+        ] {
+            let op = OperationState {
+                items: live.clone(),
+                phase,
+                ..OperationState::default()
+            };
+            for runs in [&runs[..0], &runs[..1], &runs[..]] {
+                assert_eq!(
+                    merged_rows(&op, runs),
+                    scanned_rows(&op, runs),
+                    "{phase:?} with {} reports",
+                    runs.len()
+                );
+            }
+        }
+        // The two phase orders really differ: a run's report wins once it
+        // has ended, the live item while it has not.
+        let at = |phase| {
+            let op = OperationState {
+                items: live.clone(),
+                phase,
+                ..OperationState::default()
+            };
+            merged_rows(&op, &runs)
+                .into_iter()
+                .find(|row| row.target == FileId::new(3))
+                .map(|row| row.status)
+        };
+        assert_eq!(at(CleanupPhase::Running), Some(Planned));
+        assert_eq!(at(CleanupPhase::Finished), Some(Succeeded));
+    }
+
+    /// A key that counts how often it is compared for equality.
+    struct Counted<'a> {
+        id: FileId,
+        comparisons: &'a Cell<usize>,
+    }
+
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.comparisons.set(self.comparisons.get() + 1);
+            self.id == other.id
+        }
+    }
+
+    impl Eq for Counted<'_> {}
+
+    impl Hash for Counted<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[test]
+    fn newest_per_key_does_linear_work() {
+        // 10,000 distinct targets, then every one again: a scan of the rows
+        // makes n² = 100 million comparisons here (measured); an index
+        // makes about one per repeated item, plus rare hash-tag collisions.
+        const N: u64 = 10_000;
+        let first: Vec<PlanItem> = (0..N).map(|t| item(t, PlanItemStatus::Planned)).collect();
+        let second: Vec<PlanItem> = (0..N).map(|t| item(t, PlanItemStatus::Succeeded)).collect();
+        let comparisons = Cell::new(0);
+        let rows = newest_per_key(first.iter().chain(&second), |item| Counted {
+            id: item.target,
+            comparisons: &comparisons,
+        });
+        assert_eq!(
+            rows, second,
+            "one row per target, newest state, first order"
+        );
+        let items = usize::try_from(2 * N).unwrap_or(usize::MAX);
+        assert!(
+            comparisons.get() <= 2 * items,
+            "{} key comparisons for {items} items",
+            comparisons.get()
+        );
+    }
+
+    #[test]
+    fn rows_are_built_once_per_pass_and_rebuilt_for_a_new_report() {
+        let ctx = egui::Context::default();
+        let mut draft = Draft::default();
+        let mut op = OperationState {
+            items: vec![item(1, PlanItemStatus::Planned)],
+            phase: CleanupPhase::Running,
+            ..OperationState::default()
+        };
+        // egui insists that a pass's texture changes are taken; nothing
+        // here paints, so they are dropped.
+        let pass = |run: &mut dyn FnMut(&mut egui::Ui)| {
+            ctx.run_ui(egui::RawInput::default(), |ui| run(ui))
+                .textures_delta
+                .clear();
+        };
+        pass(&mut |ui| {
+            let body = rows_for_pass(ui, &mut draft, &op);
+            let footer = rows_for_pass(ui, &mut draft, &op);
+            assert!(
+                Arc::ptr_eq(&body, &footer),
+                "the footer reuses the body's rows"
+            );
+            // A report recorded later in the same pass is not hidden.
+            draft
+                .runs
+                .push(report(1, vec![item(2, PlanItemStatus::Failed)]));
+            let after = rows_for_pass(ui, &mut draft, &op);
+            assert_eq!(after.len(), 2, "the new report's row is shown");
+        });
+        // A new pass never reuses the last pass's rows.
+        op.items[0].status = PlanItemStatus::Succeeded;
+        pass(&mut |ui| {
+            let rows = rows_for_pass(ui, &mut draft, &op);
+            assert_eq!(rows[1].status, PlanItemStatus::Succeeded);
+        });
     }
 }
