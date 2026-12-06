@@ -959,6 +959,38 @@ mod shell {
         assert!(text.contains("preferences still not written"), "{text}");
     }
 
+    /// Undoing the change ends the streak: the next failure, of a new
+    /// change, is the first of its own streak and warns again. The
+    /// regression carried the old count over, so it logged at debug.
+    #[test]
+    fn shell_undoing_a_failed_change_ends_the_failure_streak() {
+        let (mut h, fixture) = launch("prefs-undone");
+        block_preferences(&fixture.dirs);
+        let log = Captured::default();
+        log.during(|| {
+            app_mut(&mut h).push_intent(UiIntent::ZoomIn);
+            h.run();
+            // Back to the saved zoom: nothing left to write.
+            app_mut(&mut h).push_intent(UiIntent::ZoomOut);
+            h.run();
+            assert_eq!(
+                state(&h).preferences,
+                PresentationState::default().preferences
+            );
+            app_mut(&mut h).push_intent(UiIntent::ZoomIn);
+            h.run();
+            // Forced, so the test does not wait out the write interval.
+            app_mut(&mut h).on_exit();
+        });
+        let text = log.text();
+        let warnings = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("preferences not written"))
+            .count();
+        assert_eq!(warnings, 2, "{text}");
+        assert!(!text.contains("preferences still not written"), "{text}");
+    }
+
     /// The app takes the preferences `run` loaded for the window and does
     /// not read the file again, so a broken file warns once per start.
     #[test]

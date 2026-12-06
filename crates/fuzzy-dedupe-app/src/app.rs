@@ -348,11 +348,8 @@ pub struct FuzzyDedupeApp {
     /// The preferences as last written (or loaded); a difference is a
     /// change to write.
     saved_preferences: PreferencesState,
-    /// When the last write was tried, successful or not.
-    last_preferences_attempt: Option<Instant>,
-    /// Failed writes since the last success: the backoff's exponent, and
-    /// what keeps a failure streak to one warning.
-    preferences_failures: u32,
+    /// When writes are due, and the failure streak's length.
+    preferences_writes: WriteStreak,
     /// The window as `record_window` last saw it.
     observed_window: WindowObserver,
 }
@@ -379,6 +376,58 @@ pub fn preferences_write_delay(failures: u32) -> Duration {
     PREFERENCES_WRITE_INTERVAL
         .saturating_mul(factor)
         .min(PREFERENCES_RETRY_CAP)
+}
+
+/// The bookkeeping of preference write attempts: when the last was tried
+/// and how many have failed in a row. `write_preferences` owns the policy
+/// (what to write, what to log); this owns only the timing and the count,
+/// with the clock passed in so it can be tested without waiting.
+#[derive(Debug, Default)]
+struct WriteStreak {
+    /// When the last write was tried, successful or not.
+    last_attempt: Option<Instant>,
+    /// Failed writes in a row: the backoff's exponent, and what keeps a
+    /// failure streak to one warning.
+    failures: u32,
+}
+
+impl WriteStreak {
+    /// Whether an unforced write may start at `now`.
+    fn due(&self, now: Instant) -> bool {
+        self.last_attempt.is_none_or(|at| {
+            now.saturating_duration_since(at) >= preferences_write_delay(self.failures)
+        })
+    }
+
+    /// Records an attempt starting at `now`.
+    fn attempted(&mut self, now: Instant) {
+        self.last_attempt = Some(now);
+    }
+
+    /// Ends the streak after a successful write; the failures it had.
+    fn succeeded(&mut self) -> u32 {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// Counts a failed write; the streak's length including it.
+    fn failed(&mut self) -> u32 {
+        self.failures = self.failures.saturating_add(1);
+        self.failures
+    }
+
+    /// Ends the streak because nothing is left to write: the preferences
+    /// went back to the saved value. Without this, a streak the user undid
+    /// carried over to the next, unrelated failure, which then logged its
+    /// first failure at debug instead of warning and waited the old
+    /// backoff (up to [`PREFERENCES_RETRY_CAP`]) for its first attempt.
+    ///
+    /// The last attempt's time is kept: the next change is then due at
+    /// [`PREFERENCES_WRITE_INTERVAL`] after it, the normal throttle.
+    /// Rejected: clearing it, which would let undo-and-redo toggling start
+    /// a write on every change, unthrottled.
+    fn settled(&mut self) {
+        self.failures = 0;
+    }
 }
 
 /// Rounds of follow-up intents dispatched per frame: an intent's dispatch
@@ -479,8 +528,7 @@ impl FuzzyDedupeApp {
             intents_last_frame: 0,
             cpu_usage: None,
             saved_preferences,
-            last_preferences_attempt: None,
-            preferences_failures: 0,
+            preferences_writes: WriteStreak::default(),
             observed_window: WindowObserver::default(),
         })
     }
@@ -577,35 +625,34 @@ impl FuzzyDedupeApp {
     /// write is retried with that backoff while the preferences still
     /// differ (C-08: a failure is never fatal); the first failure of a
     /// streak warns and later ones log at debug, so a read-only disk costs
-    /// one warning, not one a second. Writes nothing, not even on exit,
+    /// one warning, not one a second. A streak ends at a successful write
+    /// or when the preferences return to the saved value, since either
+    /// leaves nothing to retry. Writes nothing, not even on exit,
     /// while the hook isolates the preferences (a measurement run).
     fn write_preferences(&mut self, force: bool) {
-        if self.measure.isolates_preferences() || self.state.preferences == self.saved_preferences {
+        if self.measure.isolates_preferences() {
             return;
         }
-        let delay = preferences_write_delay(self.preferences_failures);
-        let due = self
-            .last_preferences_attempt
-            .is_none_or(|at| at.elapsed() >= delay);
-        if !force && !due {
+        if self.state.preferences == self.saved_preferences {
+            self.preferences_writes.settled();
             return;
         }
-        self.last_preferences_attempt = Some(Instant::now());
+        let now = Instant::now();
+        if !force && !self.preferences_writes.due(now) {
+            return;
+        }
+        self.preferences_writes.attempted(now);
         let files = AppFiles::new(&self.services.dirs);
         match preferences::store(&files, &self.services.dirs, &self.state.preferences) {
             Ok(()) => {
-                if self.preferences_failures > 0 {
-                    tracing::info!(
-                        failures = self.preferences_failures,
-                        "preferences written after failed attempts"
-                    );
+                let failures = self.preferences_writes.succeeded();
+                if failures > 0 {
+                    tracing::info!(failures, "preferences written after failed attempts");
                 }
-                self.preferences_failures = 0;
                 self.saved_preferences = self.state.preferences.clone();
             }
             Err(err) => {
-                self.preferences_failures = self.preferences_failures.saturating_add(1);
-                let failures = self.preferences_failures;
+                let failures = self.preferences_writes.failed();
                 if failures == 1 {
                     tracing::warn!(%err, "preferences not written; retrying with backoff");
                 } else {
@@ -954,7 +1001,7 @@ mod tests {
 
     use super::{
         PREFERENCES_RETRY_CAP, PREFERENCES_WRITE_INTERVAL, WindowObserver, WindowReport,
-        observe_window, preferences_write_delay, unzoomed_size,
+        WriteStreak, observe_window, preferences_write_delay, unzoomed_size,
     };
     use crate::presentation::state::WindowPreference;
 
@@ -1067,5 +1114,29 @@ mod tests {
             .collect();
         assert_eq!(seconds, [2, 4, 8, 16, 32, 60, 60]);
         assert_eq!(preferences_write_delay(u32::MAX), PREFERENCES_RETRY_CAP);
+    }
+
+    /// The regression: undoing a change during a failure streak left the
+    /// count up, so the next, unrelated failure waited the old backoff and
+    /// was not warned about. Settling returns to the normal interval and
+    /// makes the next failure the first of a new streak.
+    #[test]
+    fn a_settled_streak_restarts_at_the_normal_interval() {
+        let start = std::time::Instant::now();
+        let mut streak = WriteStreak::default();
+        assert!(streak.due(start));
+        for _ in 0..5 {
+            streak.attempted(start);
+            streak.failed();
+        }
+        // Five failures: the next attempt waits 32 s.
+        assert!(!streak.due(start + PREFERENCES_WRITE_INTERVAL));
+
+        streak.settled();
+        // Due one interval after the last attempt, not sooner.
+        assert!(!streak.due(start));
+        assert!(streak.due(start + PREFERENCES_WRITE_INTERVAL));
+        streak.attempted(start + PREFERENCES_WRITE_INTERVAL);
+        assert_eq!(streak.failed(), 1, "the next failure starts a new streak");
     }
 }
