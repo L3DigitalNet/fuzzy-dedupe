@@ -28,12 +28,10 @@ pub mod new_scan;
 pub mod queue_identical;
 pub mod unique_text_review;
 
-use std::path::PathBuf;
-
 use crate::presentation::commands::IntentQueue;
 use crate::presentation::state::{
     CompareState, DefaultAction, DialogKind, DialogSubject, FindingsState, OperationState,
-    PreferencesState, QueueState, ScanState,
+    PickedFolder, PreferencesState, QueueState, ScanState,
 };
 
 /// What a popup reads while open, and where it sends its requests. Popups
@@ -48,8 +46,8 @@ pub struct DialogCx<'a> {
     pub operation: &'a OperationState,
     pub preferences: &'a PreferencesState,
     /// Folders the picker returned since the last frame (`UiIntent::
-    /// PickFolders`); the popup takes them.
-    pub picked_folders: &'a mut Option<Vec<PathBuf>>,
+    /// PickFolders`), already probed for existence; the popup takes them.
+    pub picked_folders: &'a mut Option<Vec<PickedFolder>>,
     pub intents: &'a mut IntentQueue,
 }
 

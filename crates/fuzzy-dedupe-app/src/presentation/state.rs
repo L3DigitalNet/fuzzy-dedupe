@@ -497,8 +497,22 @@ pub struct DialogState {
     /// Focus to restore on the next frame, set when an overlay closes.
     pub restore_focus: Option<egui::Id>,
     /// Folders the picker returned for the open popup (New scan's + Add
-    /// folder), waiting for the popup to take them.
-    pub picked_folders: Option<Vec<PathBuf>>,
+    /// folder), each already checked for existence, waiting for the popup
+    /// to take them.
+    pub picked_folders: Option<Vec<PickedFolder>>,
+}
+
+/// One folder the picker returned, with whether it was a directory when
+/// the pick arrived.
+///
+/// The existence probe runs where the pick is delivered
+/// (`commands::probe_picked`, from `Services::poll`), never in the popup:
+/// a metadata call on a slow or dead network mount must not stall a frame
+/// (spec §5.2), and the popup only sees the pick while drawing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedFolder {
+    pub path: PathBuf,
+    pub exists: bool,
 }
 
 impl DialogState {

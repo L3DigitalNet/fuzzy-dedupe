@@ -7,7 +7,8 @@
 //!
 //! The popup is drawn alone, body then footer as the dialog host draws
 //! them, headless through `egui_kittest`; a test hands it picked folders
-//! the way the picker's dispatch does, through `DialogCx::picked_folders`.
+//! the way the picker's delivery does: probed for existence by
+//! `commands::probe_picked`, then through `DialogCx::picked_folders`.
 //! A folder that must turn from missing into present is created under
 //! `CARGO_TARGET_TMPDIR`; nothing else on disk is touched.
 
@@ -19,10 +20,10 @@ mod new_scan_folders {
     use egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use fuzzy_dedupe_app::presentation::commands::{IntentQueue, UiIntent};
+    use fuzzy_dedupe_app::presentation::commands::{self, IntentQueue, UiIntent};
     use fuzzy_dedupe_app::presentation::state::{
-        CompareState, DialogSubject, FindingsState, OperationState, PreferencesState, QueueState,
-        ScanState,
+        CompareState, DialogSubject, FindingsState, OperationState, PickedFolder, PreferencesState,
+        QueueState, ScanState,
     };
     use fuzzy_dedupe_app::ui::dialogs::{DialogCx, new_scan};
     use fuzzy_dedupe_app::ui::{glyphs, theme};
@@ -39,7 +40,7 @@ mod new_scan_folders {
         compare: CompareState,
         operation: OperationState,
         subject: DialogSubject,
-        picked: Option<Vec<PathBuf>>,
+        picked: Option<Vec<PickedFolder>>,
         intents: IntentQueue,
         draft: Option<new_scan::Draft>,
         /// The harness runs a frame while it is built, before the theme is
@@ -148,7 +149,7 @@ mod new_scan_folders {
     }
 
     fn pick(h: &mut Popup, folders: Vec<PathBuf>) {
-        h.state_mut().picked = Some(folders);
+        h.state_mut().picked = Some(commands::probe_picked(folders));
         h.run();
     }
 

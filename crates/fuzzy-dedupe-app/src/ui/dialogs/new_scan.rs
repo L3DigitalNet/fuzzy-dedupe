@@ -34,15 +34,15 @@
 //! arrives at dispatch, after it has closed).
 //!
 //! Folder problems (§11.6 "inline folder problems"): a missing folder is
-//! detected with one `std::fs::metadata` call per listed folder when the
-//! popup opens, never listing or opening anything inside it; `open` runs
-//! from intent dispatch, after the UI pass. Each folder the picker adds is
-//! checked with the same probe, so a folder flagged at open and then
-//! removed and added back is judged as it is now, not as it was. The
-//! picked folders reach the popup only through `show`, so that check runs
-//! while drawing: a bounded exception to spec §5.2's rule, one metadata
-//! call per newly listed folder on the one frame a pick arrives.
-//! Removing a folder forgets its flag with it. A nested folder
+//! detected with one metadata call per listed folder
+//! (`commands::folder_exists`), never listing or opening anything inside
+//! it. Drawing never calls the filesystem (spec §5.2): the listed folders
+//! are probed when the popup opens, by `open`, which runs from intent
+//! dispatch after the UI pass, and each folder the picker returns is probed
+//! as the pick is delivered (`commands::probe_picked`), so `show` only reads
+//! the result. A folder flagged at open and then removed and added back is
+//! therefore judged as it is now, not as it was. Removing a folder forgets
+//! its flag with it. A nested folder
 //! (one inside another listed folder, compared by path components with no
 //! link resolution, per the owner's "trust the root" decision) is scanned
 //! once, as part of the outer folder, and is a note, not an error; a
@@ -57,9 +57,9 @@ use fuzzy_dedupe_engine::fixtures;
 use fuzzy_dedupe_engine::service::StartScan;
 use fuzzy_dedupe_platform::picker::PickRequest;
 
-use crate::presentation::commands::UiIntent;
+use crate::presentation::commands::{self, UiIntent};
 use crate::presentation::projections::thousands;
-use crate::presentation::state::DialogKind;
+use crate::presentation::state::{DialogKind, PickedFolder};
 use crate::ui::dialogs::matching_rules::{
     self, RulesDraft, action_row, check_box, primary_button, secondary_button,
 };
@@ -132,7 +132,7 @@ pub fn open(cx: &mut DialogCx<'_>) -> Draft {
     let missing = setup
         .folders
         .iter()
-        .filter(|folder| !folder_exists(&folder.path))
+        .filter(|folder| !commands::folder_exists(&folder.path))
         .map(|folder| folder.path.clone())
         .collect();
     let form = Form {
@@ -148,12 +148,6 @@ pub fn open(cx: &mut DialogCx<'_>) -> Draft {
     Draft {
         form: Box::new(form),
     }
-}
-
-/// Whether `path` names a directory, by its metadata alone. Follows a link
-/// at the root itself, which the scan trusts; nothing below it is read.
-fn folder_exists(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Draws the body; [`footer`] draws the actions. Never closes the popup
@@ -289,16 +283,18 @@ fn blocking_problem(draft: &Form) -> Option<&'static str> {
 }
 
 /// Appends picked folders the list does not already hold, unprotected,
-/// each checked for existence as `open` checks the listed ones.
+/// each flagged by the existence probe its delivery ran
+/// (`commands::probe_picked`), the same probe `open` runs on the listed
+/// ones.
 ///
 /// Rejected: trusting the picker, which returns existing folders, and
 /// clearing the flag unprobed. The portal answers for the folder as it was
 /// when chosen, and the probe keeps one rule for every listed folder,
 /// whichever way it arrived.
-fn add_folders(draft: &mut Form, picked: Vec<PathBuf>) {
-    for path in picked {
+fn add_folders(draft: &mut Form, picked: Vec<PickedFolder>) {
+    for PickedFolder { path, exists } in picked {
         if !draft.folders.iter().any(|folder| folder.path == path) {
-            if folder_exists(&path) {
+            if exists {
                 draft.missing.remove(&path);
             } else {
                 draft.missing.insert(path.clone());

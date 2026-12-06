@@ -16,7 +16,7 @@
 //! on later frames, never waited on; copy-path intents go to egui's
 //! clipboard output. Nothing here deletes, writes or spawns anything itself.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Context, Key, ViewportCommand};
 use fuzzy_dedupe_domain::{
@@ -32,8 +32,8 @@ use fuzzy_dedupe_platform::picker::{FolderPicker, PickHandle, PickOutcome, PickR
 
 use crate::presentation::events;
 use crate::presentation::state::{
-    ComparePair, DialogKind, DialogSubject, Invoker, MenuKind, PresentationState, RowId, Severity,
-    StatusMessage, ThemeOverride, UniqueTextSubject, WorkspaceState,
+    ComparePair, DialogKind, DialogSubject, Invoker, MenuKind, PickedFolder, PresentationState,
+    RowId, Severity, StatusMessage, ThemeOverride, UniqueTextSubject, WorkspaceState,
 };
 use crate::ui::widgets::dialog_host;
 
@@ -252,7 +252,9 @@ impl Services {
         {
             self.pending_pick = None;
             match result {
-                Ok(PickOutcome::Chosen(folders)) => state.dialog.picked_folders = Some(folders),
+                Ok(PickOutcome::Chosen(folders)) => {
+                    state.dialog.picked_folders = Some(probe_picked(folders));
+                }
                 Ok(PickOutcome::Dismissed) => {}
                 Err(err) => state.status = Some(error(err.to_string())),
             }
@@ -272,6 +274,32 @@ impl Services {
         self.view_revision = Some(published.revision);
         events::sync_view(state, published.view);
     }
+}
+
+/// Whether `path` names a directory, by its metadata alone. Follows a link
+/// at the root itself, which the scan trusts; nothing below it is read.
+///
+/// The one existence probe for New scan's folders. Called only outside the
+/// UI pass: from New scan's `open`, which runs from intent dispatch, and
+/// from [`probe_picked`] when a pick arrives. Drawing code never calls it
+/// (spec §5.2): on a slow or dead network mount one metadata call can
+/// block for seconds.
+#[must_use]
+pub fn folder_exists(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// The picker's folders, each probed with [`folder_exists`] as it is
+/// delivered, so the popup that takes them makes no filesystem call.
+#[must_use]
+pub fn probe_picked(folders: Vec<PathBuf>) -> Vec<PickedFolder> {
+    folders
+        .into_iter()
+        .map(|path| PickedFolder {
+            exists: folder_exists(&path),
+            path,
+        })
+        .collect()
 }
 
 fn error(text: String) -> StatusMessage {
