@@ -9,7 +9,11 @@
 //! frame, as eframe builds it, and each frame runs `run_logic` then `draw`,
 //! eframe's `App::logic` then `App::ui`. Adapters are test doubles: no test
 //! starts `xdg-open`, opens a portal or reads the real clock for expiry.
-//! Every directory lives under `CARGO_TARGET_TMPDIR`, unique per run.
+//! Every directory lives under `CARGO_TARGET_TMPDIR`, unique per run,
+//! except the link-refusal cases, which read the platform crate's committed
+//! symbolic-link fixtures (`crates/fuzzy-dedupe-platform/fixtures/`): C-09
+//! bars test code from creating a link, and a refused open writes nothing
+//! there.
 //!
 //! Colours are asserted on painted shapes, never as literals: the expected
 //! value is always `theme::palette(mode).color(token)`.
@@ -25,7 +29,8 @@ mod shell {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use fuzzy_dedupe_app::app::{
-        self, AppDeps, Clock, FuzzyDedupeApp, MIN_WINDOW_SIZE, log_subscriber, platform_log_expiry,
+        self, AppDeps, Clock, FuzzyDedupeApp, LogSetupError, MIN_WINDOW_SIZE, log_subscriber,
+        log_subscriber_dated, platform_log_expiry,
     };
     use fuzzy_dedupe_app::measure::NoMeasurement;
     use fuzzy_dedupe_app::presentation::commands::{
@@ -50,7 +55,7 @@ mod shell {
         BuildCleanupPlan, EngineConfig, EngineEvent, EngineRequest, ExecuteApprovedPlan,
         ReviewCommand, ScanEvent,
     };
-    use fuzzy_dedupe_platform::app_files::AppFiles;
+    use fuzzy_dedupe_platform::app_files::{AppFileError, AppFiles};
     use fuzzy_dedupe_platform::dirs::AppDirs;
     use fuzzy_dedupe_platform::fonts::SystemFontLookup;
     use fuzzy_dedupe_platform::log_retention::{LogDate, log_file_name};
@@ -444,7 +449,7 @@ mod shell {
         let after = LogDate::today_utc();
         assert!(dirs.log_dir().ends_with("state/fuzzy-dedupe/logs"));
         assert_eq!(names.len(), 1, "{names:?}");
-        // The roller's name is exactly the C-07 expiry's pattern; any other
+        // The writer's name is exactly the C-07 expiry's pattern; any other
         // name would make every log "not ours" and never expire.
         assert!(
             names[0] == log_file_name(before) || names[0] == log_file_name(after),
@@ -465,7 +470,7 @@ mod shell {
     }
 
     #[test]
-    fn shell_roller_has_no_count_cap_that_deletes_recent_logs() {
+    fn shell_log_writer_has_no_count_cap_that_deletes_recent_logs() {
         let dirs = dirs_for("log-cap");
         let files = AppFiles::new(&dirs);
         files.ensure_dir(dirs.log_dir()).expect("log dir");
@@ -490,6 +495,110 @@ mod shell {
             assert!(names.contains(name), "{name} was removed: {names:?}");
         }
         assert!(names.contains(&log_file_name(today)) || names.len() == recent.len() + 1);
+    }
+
+    #[test]
+    fn shell_log_file_is_opened_at_startup_under_the_injected_date() {
+        let dirs = dirs_for("log-dated");
+        let day = date(2026, 3, 14);
+        let setup = log_subscriber_dated(&dirs, None, move || day).expect("logging starts");
+        // Before any event: the eager open is what lets a refused file
+        // surface at startup rather than as silently dropped events.
+        assert!(dirs.log_dir().join(log_file_name(day)).is_file());
+        tracing::subscriber::with_default(setup.subscriber, || tracing::info!("marker-dated"));
+        drop(setup.guard);
+        let names: Vec<String> = std::fs::read_dir(dirs.log_dir())
+            .expect("log dir exists")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [log_file_name(day)]);
+        let text =
+            std::fs::read_to_string(dirs.log_dir().join(log_file_name(day))).expect("log readable");
+        assert!(text.contains("marker-dated"), "{text}");
+    }
+
+    /// The platform crate's committed link fixture `rel`.
+    fn platform_fixture(rel: &str) -> PathBuf {
+        // `parent`, not a `..` join: the app-owned writer refuses any path
+        // with a `..` component, so the roots must be spelled without one.
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .join("fuzzy-dedupe-platform/fixtures")
+            .join(rel)
+    }
+
+    /// Fails loudly when a checkout dereferenced the fixture link, so the
+    /// refusal tests cannot pass vacuously on a plain file or directory.
+    #[track_caller]
+    fn assert_is_link(path: &Path) {
+        let meta = std::fs::symlink_metadata(path)
+            .unwrap_or_else(|e| panic!("fixture {} is missing: {e}", path.display()));
+        assert!(
+            meta.file_type().is_symlink(),
+            "fixture {} must be a symbolic link; was the checkout dereferenced?",
+            path.display()
+        );
+    }
+
+    fn fixture_state_dirs(rel: &str) -> AppDirs {
+        let state = platform_fixture(rel);
+        AppDirs::resolve(
+            move |var| (var == "XDG_STATE_HOME").then(|| state.clone().into_os_string()),
+            &scratch("fixture-home"),
+        )
+    }
+
+    #[test]
+    fn shell_logging_refuses_a_link_at_the_days_file_name() {
+        // `linked-entry` holds `fuzzy-dedupe.2026-01-01.log` as a link to
+        // `decoy-file.log`, so the writer is dated to that day.
+        let day = date(2026, 1, 1);
+        let dirs = fixture_state_dirs("linked-entry/state");
+        let entry = dirs.log_dir().join(log_file_name(day));
+        assert_is_link(&entry);
+        let decoy = platform_fixture("linked-entry/decoy-file.log");
+        let before = std::fs::read(&decoy).expect("read decoy");
+
+        let Err(err) = log_subscriber_dated(&dirs, None, move || day) else {
+            panic!("a link at the day's file name must fail logging setup");
+        };
+        let LogSetupError::File(io) = &err else {
+            panic!("reported as the file, not the directory: {err:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().starts_with("log file: "), "{err}");
+        assert_eq!(std::fs::read(&decoy).expect("read decoy"), before);
+        assert_is_link(&entry);
+    }
+
+    #[test]
+    fn shell_logging_refuses_a_linked_log_directory() {
+        let day = date(2026, 1, 1);
+        let dirs = fixture_state_dirs("linked-logs/state");
+        assert_is_link(dirs.log_dir());
+        let decoy_dir = platform_fixture("linked-logs/decoy-logs");
+        let decoy = decoy_dir.join(log_file_name(day));
+        let before = std::fs::read(&decoy).expect("read decoy");
+
+        let Err(err) = log_subscriber_dated(&dirs, None, move || day) else {
+            panic!("a linked log directory must fail logging setup");
+        };
+        assert!(
+            matches!(&err, LogSetupError::Directory(AppFileError::UnsafePath(p)) if p == dirs.log_dir()),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&decoy).expect("read decoy"), before);
+        let names: Vec<String> = std::fs::read_dir(&decoy_dir)
+            .expect("read decoy dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [log_file_name(day)],
+            "nothing created behind the link"
+        );
+        assert_is_link(dirs.log_dir());
     }
 
     #[test]

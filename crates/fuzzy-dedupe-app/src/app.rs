@@ -17,19 +17,26 @@
 //! dispatch queues (plan D-008). Drawing therefore never calls the engine,
 //! a platform adapter or the filesystem (spec §5.2).
 //!
-//! Logging (spec §18.5, NFR-009, plan D-015): daily files from
-//! `tracing-appender` in the platform-resolved `logs/` directory, at info
-//! unless `RUST_LOG` says otherwise. The roller has no file-count cap; age
-//! expiry is the retention rule and runs only through the C-07
-//! [`expire_logs`], at startup and at each change of date, outside the UI
-//! pass. This crate holds no delete call.
+//! Logging (spec §18.5, NFR-009, plan D-015): daily files from the
+//! platform's [`DailyLogWriter`] in the platform-resolved `logs/` directory,
+//! behind `tracing-appender`'s non-blocking worker, at info unless
+//! `RUST_LOG` says otherwise. The writer has no file-count cap; age expiry
+//! is the retention rule and runs only through the C-07 [`expire_logs`], at
+//! startup and at each change of date, outside the UI pass. This crate
+//! holds no delete call.
+//!
+//! Rejected: `tracing-appender`'s own daily roller. It opens the day's
+//! predictable file name with a plain append-or-create, so a symbolic or
+//! hard link planted there had the app append its log to the link's
+//! target. [`DailyLogWriter`] opens every file through the app-owned
+//! writer, which refuses a link at the name or at the log directory.
 //!
 //! Cross-file contract with `fuzzy-dedupe-platform/src/log_retention.rs`:
-//! the roller's prefix, suffix and daily UTC rotation must produce
+//! the writer names each file with
 //! [`log_file_name`](fuzzy_dedupe_platform::log_retention::log_file_name)
-//! exactly, and expiry must be given the date in the same
-//! UTC time base ([`LogDate::today_utc`]). Any other naming makes every log
-//! "not ours" to the expiry, so logs would silently never expire;
+//! for the UTC date, and expiry must be given the date in the same UTC time
+//! base ([`LogDate::today_utc`]). Any other naming makes every log "not
+//! ours" to the expiry, so logs would silently never expire;
 //! `tests/shell.rs` pins the file name.
 
 use std::sync::Arc;
@@ -42,9 +49,8 @@ use fuzzy_dedupe_engine::service::{Engine, EngineConfig, ReviewCommand, ReviewSt
 use fuzzy_dedupe_platform::app_files::{AppFileError, AppFiles};
 use fuzzy_dedupe_platform::dirs::AppDirs;
 use fuzzy_dedupe_platform::fonts::{FontLookup, SystemFontLookup};
-use fuzzy_dedupe_platform::log_retention::{
-    LOG_FILE_PREFIX, LOG_FILE_SUFFIX, LogDate, expire_logs,
-};
+use fuzzy_dedupe_platform::log_retention::{LogDate, expire_logs};
+use fuzzy_dedupe_platform::log_writer::DailyLogWriter;
 use fuzzy_dedupe_platform::open::{Location, OpenError, OpenHandle, Opener, SystemOpener};
 use fuzzy_dedupe_platform::picker::{FolderPicker, PortalPicker};
 use tracing_subscriber::filter::{LevelFilter, Targets};
@@ -130,13 +136,13 @@ pub fn launch_preferences(dirs: &AppDirs, isolate: bool) -> PreferencesState {
     }
 }
 
-/// The current date in the log roller's time base. Injected so tests can
+/// The current date in the log writer's time base (UTC). Injected so tests can
 /// move the date across a rollover.
 pub trait Clock {
     fn today(&self) -> LogDate;
 }
 
-/// Today's UTC date, matching `tracing-appender`'s daily file names.
+/// Today's UTC date, matching [`DailyLogWriter`]'s daily file names.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
@@ -172,20 +178,29 @@ pub fn platform_log_expiry(dirs: AppDirs) -> LogExpiry {
 pub enum LogSetupError {
     /// The log directory could not be created through the app-owned writer.
     Directory(AppFileError),
-    /// The roller could not open its file.
-    Roller(tracing_appender::rolling::InitError),
+    /// Today's file could not be opened. A link or a non-plain file at
+    /// its name is refused with [`std::io::ErrorKind::PermissionDenied`],
+    /// and nothing was written to it.
+    File(std::io::Error),
 }
 
 impl std::fmt::Display for LogSetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Directory(err) => write!(f, "log directory: {err}"),
-            Self::Roller(err) => write!(f, "log file: {err}"),
+            Self::File(err) => write!(f, "log file: {err}"),
         }
     }
 }
 
-impl std::error::Error for LogSetupError {}
+impl std::error::Error for LogSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Directory(err) => Some(err),
+            Self::File(err) => Some(err),
+        }
+    }
+}
 
 /// The level filter for a `RUST_LOG` value: info when unset, empty or
 /// unparseable (the last also reported in the returned flag), otherwise the
@@ -219,24 +234,44 @@ pub struct LogSetup<S> {
 ///
 /// # Errors
 ///
-/// [`LogSetupError`] when the directory or the file cannot be opened.
+/// [`LogSetupError`] when the directory or today's file cannot be opened,
+/// a link at either included.
 pub fn log_subscriber(
     dirs: &AppDirs,
     rust_log: Option<&str>,
 ) -> Result<LogSetup<impl tracing::Subscriber + Send + Sync + 'static>, LogSetupError> {
+    log_subscriber_dated(dirs, rust_log, LogDate::today_utc)
+}
+
+/// As [`log_subscriber`], with the file's date taken from `today` (called
+/// once per write) instead of the UTC system clock, so tests can aim the
+/// writer at a fixed day's file name.
+///
+/// # Errors
+///
+/// As [`log_subscriber`].
+pub fn log_subscriber_dated(
+    dirs: &AppDirs,
+    rust_log: Option<&str>,
+    today: impl FnMut() -> LogDate + Send + 'static,
+) -> Result<LogSetup<impl tracing::Subscriber + Send + Sync + 'static>, LogSetupError> {
+    // Kept although `open_today` would create the directory too: it keeps a
+    // directory failure reported as one, distinct from a refused file.
     AppFiles::new(dirs)
         .ensure_dir(dirs.log_dir())
         .map_err(LogSetupError::Directory)?;
-    // No `max_log_files`: a count cap would delete by count, not age, and
+    // Opened eagerly: the writer itself opens lazily and retries every
+    // write, so without this a refused file would never surface at startup
+    // and the app would run with every event silently dropped by the
+    // non-blocking worker. After a later failure (the file removed or
+    // replaced by a link while the app runs) the writer keeps retrying on
+    // each write; nothing reaches the link's target in the meantime.
+    // No file-count cap: a count cap would delete by count, not age, and
     // intermittent use makes a few daily files span far more than 7 days
     // (plan D-015). Expiry by age is `expire_logs`' job alone.
-    let roller = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix(LOG_FILE_PREFIX)
-        .filename_suffix(LOG_FILE_SUFFIX)
-        .build(dirs.log_dir())
-        .map_err(LogSetupError::Roller)?;
-    let (writer, guard) = tracing_appender::non_blocking(roller);
+    let mut file = DailyLogWriter::with_clock(dirs, today);
+    file.open_today().map_err(LogSetupError::File)?;
+    let (writer, guard) = tracing_appender::non_blocking(file);
     let (filter, parsed) = level_filter(rust_log);
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
