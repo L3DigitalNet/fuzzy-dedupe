@@ -375,6 +375,32 @@ impl FuzzyDedupeApp {
         deps: AppDeps,
         startup: StartupScenario,
     ) -> std::io::Result<Self> {
+        // A measurement run starts on the defaults, not the saved file
+        // (`FrameHook::isolates_preferences`); `write_preferences` keeps the
+        // other half of that contract.
+        let preferences = launch_preferences(&deps.dirs, deps.measure.isolates_preferences());
+        Self::with_preferences(ctx, deps, startup, preferences)
+    }
+
+    /// [`FuzzyDedupeApp::with_startup`] on `preferences` already loaded,
+    /// which it does not read again. [`run`] loads them once, before the
+    /// window exists, to size the window, and hands the same value in here;
+    /// a second `preferences::load` would repeat every warning it logs.
+    ///
+    /// `preferences` must be [`launch_preferences`]'s answer for
+    /// `deps.measure`: the defaults while the hook isolates the preferences.
+    /// `write_preferences` compares against them, so a value other than the
+    /// file's would be written over it at the first change.
+    ///
+    /// # Errors
+    ///
+    /// As [`FuzzyDedupeApp::new`].
+    pub fn with_preferences(
+        ctx: &Context,
+        deps: AppDeps,
+        startup: StartupScenario,
+        preferences: PreferencesState,
+    ) -> std::io::Result<Self> {
         let AppDeps {
             dirs,
             opener,
@@ -398,10 +424,6 @@ impl FuzzyDedupeApp {
         // Before the first pass, so every icon draws on the first frame.
         glyphs::install(ctx);
 
-        // A measurement run starts on the defaults, not the saved file
-        // (`FrameHook::isolates_preferences`); `write_preferences` keeps the
-        // other half of that contract.
-        let preferences = launch_preferences(&dirs, measure.isolates_preferences());
         let mut state = PresentationState {
             preferences,
             ..PresentationState::default()
@@ -868,11 +890,21 @@ pub fn run() -> eframe::Result {
         }
     };
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting");
+    // Loaded once, here, because the window needs the size before the app
+    // exists; the app is handed the same value. `measure::active()` is true
+    // exactly when `AppDeps::system`'s hook isolates the preferences, which
+    // is the contract `with_preferences` asks for.
+    let preferences = launch_preferences(&dirs, crate::measure::active());
     let result = eframe::run_native(
         APP_TITLE,
-        native_options_for(&launch_preferences(&dirs, crate::measure::active())),
+        native_options_for(&preferences),
         Box::new(move |cc| {
-            let app = FuzzyDedupeApp::new(&cc.egui_ctx, AppDeps::system(dirs))?;
+            let app = FuzzyDedupeApp::with_preferences(
+                &cc.egui_ctx,
+                AppDeps::system(dirs),
+                crate::measure::startup(),
+                preferences,
+            )?;
             Ok(Box::new(app))
         }),
     );

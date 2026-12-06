@@ -850,6 +850,40 @@ mod shell {
         assert!(text.contains("preferences still not written"), "{text}");
     }
 
+    /// The app takes the preferences `run` loaded for the window and does
+    /// not read the file again, so a broken file warns once per start.
+    #[test]
+    fn shell_preferences_handed_in_are_not_loaded_again() {
+        let (deps, fixture) = fixture("prefs-once");
+        // A file the load would warn about: a directory stands in its place.
+        block_preferences(&fixture.dirs);
+        let mut handed_in = PresentationState::default().preferences;
+        handed_in.theme = ThemeOverride::Dark;
+        let ctx = egui::Context::default();
+        let log = Captured::default();
+        let app = log.during(|| {
+            FuzzyDedupeApp::with_preferences(
+                &ctx,
+                deps,
+                fuzzy_dedupe_app::measure::StartupScenario::Fixture(
+                    fuzzy_dedupe_engine::fixtures::ScenarioKind::Design,
+                ),
+                handed_in.clone(),
+            )
+            .expect("engine starts")
+        });
+        assert_eq!(app.state.preferences, handed_in);
+        let text = log.text();
+        assert!(!text.contains("preferences unreadable"), "{text}");
+        // Positive control: the same capture sees the load's warning.
+        log.during(|| preferences::load(&fixture.dirs));
+        assert!(
+            log.text().contains("preferences unreadable"),
+            "{}",
+            log.text()
+        );
+    }
+
     // ── Round 2: comparison, cleanup, NeedsReview, subjects ─────────────
 
     fn app_mut(h: &mut Shell) -> &mut FuzzyDedupeApp {
