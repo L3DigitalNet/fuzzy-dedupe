@@ -30,7 +30,7 @@
 //! keeps no copy, so a menu the host closes or swaps is drawn closed or
 //! swapped on the next frame. What the slot cannot hold (a row menu's
 //! anchor, whether the menu has drawn yet, Choose columns… expanded) is
-//! [`MenuLocal`], egui temporary data that resets whenever the slot holds
+//! `MenuLocal`, egui temporary data that resets whenever the slot holds
 //! no Findings menu. Every menu item first closes the overlay, then sends
 //! its own intent, so the dialog host's focus return and a following popup
 //! see a closed menu. A press anywhere outside an open menu closes it,

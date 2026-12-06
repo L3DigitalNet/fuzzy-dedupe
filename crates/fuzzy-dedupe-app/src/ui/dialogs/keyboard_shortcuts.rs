@@ -15,7 +15,7 @@
 //! as a table row, and where §11 is silent the frame decides (spec
 //! precedence rule; T40 item P6).
 //!
-//! Each chord of a row gets its own key cap (§11.6, [`chords`]). Caps that
+//! Each chord of a row gets its own key cap (§11.6, `chords`). Caps that
 //! do not fit beside the action wrap onto lines below it, so at 200% zoom
 //! no cap runs past its column.
 //!

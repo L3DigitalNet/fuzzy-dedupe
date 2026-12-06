@@ -636,7 +636,7 @@ fn fit_toolbar(ui: &Ui, view: Option<&CompareView>) -> ToolbarFit {
 
 /// The narrowest budget in which the toolbar shows every item, ‹ Findings
 /// included, with nothing dropped or moved into More actions
-/// ([`ToolbarFit::All`]): the minimum `shell::toolbar_row` keeps beside the
+/// (`ToolbarFit::All`): the minimum `shell::toolbar_row` keeps beside the
 /// full Review cleanup label before it shortens that label (see its
 /// contract). Frame `29:3648` is the case where it does not fit.
 #[must_use]

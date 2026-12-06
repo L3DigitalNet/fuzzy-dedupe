@@ -187,7 +187,7 @@ pub enum PopupOpener {
     Chord(Modifiers, Key),
     /// No global chord reaches it: the app's own `UiIntent::OpenDialog`, as
     /// the control that opens it pushes, with a subject from the startup
-    /// data ([`T3Subjects`]).
+    /// data (`T3Subjects`).
     Intent,
 }
 
