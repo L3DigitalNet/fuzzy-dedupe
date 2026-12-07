@@ -170,6 +170,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Unit cases for the checker's rule 5a scanner, on source text alone:
+      # the real workspace is clean, so the next step alone cannot show that
+      # a 5a branch still fires.
+      - name: Test the boundary checker
+        run: python3 .github/scripts/test_check_boundaries.py
       # Reads .github/boundaries.toml by default (plan D-011, Appendix A C-7);
       # this is the same invocation as the local proof.
       - name: Check crate boundaries
