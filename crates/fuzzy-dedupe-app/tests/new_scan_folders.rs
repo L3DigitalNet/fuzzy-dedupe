@@ -8,8 +8,9 @@
 //! The popup is drawn alone, body then footer as the dialog host draws
 //! them, headless through `egui_kittest`; a test hands it picked folders
 //! the way the picker's delivery does: probed for existence by
-//! `commands::probe_picked`, then through `DialogCx::picked_folders`.
-//! A folder that must turn from missing into present is created under
+//! `commands::probe_picked`, then through `DialogCx::picked_folders`, or,
+//! to prove `show` never probes again, with a delivered result that
+//! contradicts the disk. A folder that must exist is created under
 //! `CARGO_TARGET_TMPDIR`; nothing else on disk is touched.
 
 mod new_scan_folders {
@@ -194,6 +195,55 @@ mod new_scan_folders {
         assert!(
             !sent.iter().any(|i| matches!(i, UiIntent::StartNewScan(_))),
             "a missing folder still blocks Start scan: {sent:?}"
+        );
+    }
+
+    /// Hands the popup a pick as delivered, without `probe_picked`, so the
+    /// delivered `exists` can disagree with the disk.
+    fn deliver(h: &mut Popup, path: &Path, exists: bool) {
+        h.state_mut().picked = Some(vec![PickedFolder {
+            path: path.to_path_buf(),
+            exists,
+        }]);
+        h.run();
+    }
+
+    // The next two tests pin spec §5.2 (drawing never calls the
+    // filesystem): every other test here delivers a pick through
+    // `probe_picked`, whose answer always matches the disk, so a `show` that
+    // probed the folder again would pass them. Here the delivered answer
+    // contradicts the disk, and only the delivered one may win.
+
+    #[test]
+    fn new_scan_an_existing_folder_delivered_as_missing_is_flagged() {
+        let mut h = launch(&[]);
+        let folder = scratch("present");
+        create(&folder);
+        deliver(&mut h, &folder, false);
+        h.get_by_label(&new_scan::shown_path(&folder));
+        assert!(flagged(&h), "the delivered probe result is trusted");
+
+        click(&mut h, "Start scan");
+        let sent = h.state_mut().intents.drain();
+        assert!(
+            !sent.iter().any(|i| matches!(i, UiIntent::StartNewScan(_))),
+            "a folder delivered as missing blocks Start scan: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn new_scan_a_missing_folder_delivered_as_present_is_not_flagged() {
+        let mut h = launch(&[]);
+        let folder = scratch("absent");
+        deliver(&mut h, &folder, true);
+        h.get_by_label(&new_scan::shown_path(&folder));
+        assert!(!flagged(&h), "the delivered probe result is trusted");
+
+        click(&mut h, "Start scan");
+        let sent = h.state_mut().intents.drain();
+        assert!(
+            sent.iter().any(|i| matches!(i, UiIntent::StartNewScan(_))),
+            "a folder delivered as present does not block Start scan: {sent:?}"
         );
     }
 }
