@@ -38,6 +38,10 @@ def _load_checker() -> ModuleType:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
+    # Registered before execution: `@dataclass` resolves the checker's
+    # postponed annotations through `sys.modules[cls.__module__]`, and on
+    # Python 3.14 (the CI runner's) a module absent from it fails to load.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
