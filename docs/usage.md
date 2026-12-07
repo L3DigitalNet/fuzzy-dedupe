@@ -70,10 +70,12 @@ The binary reads no command-line arguments. Two environment variables change wha
 
 ## FILES
 
-- `$XDG_CONFIG_HOME/fuzzy-dedupe/preferences.toml` — window size, zoom, theme, column widths, comparison view settings, scan setup and saved matching rules. The application writes it when a preference changes. It never holds scan results, the queue or review decisions. A missing file is the first start. An unreadable or newer-version file gives the defaults and a logged warning, and the application leaves the file alone until a preference changes.
-- `$XDG_STATE_HOME/fuzzy-dedupe/logs/fuzzy-dedupe.YYYY-MM-DD.log` — one log file per UTC day. The application deletes its own logs dated more than 7 days earlier and touches no other file. Logs record events and file paths, never document text. Menu, then Open log folder, opens this directory.
+- `$XDG_CONFIG_HOME/fuzzy-dedupe/preferences.toml` — window size, zoom, theme, column widths, comparison view settings, scan setup and saved matching rules. The application writes it when a preference changes. It never holds scan results, the queue or review decisions. A missing file is the first start. An unreadable or newer-version file gives the defaults and a logged warning, and the application leaves the file alone until a preference changes. A file larger than 1 MiB counts as unreadable. Each write goes to a hidden temporary file in the same directory, `.preferences.toml.<pid>.<n>.tmp`, which is then renamed into place. A later write removes a leftover of that name once it is 10 minutes old.
+- `$XDG_STATE_HOME/fuzzy-dedupe/logs/fuzzy-dedupe.YYYY-MM-DD.log` — one log file per UTC day. The application deletes its own logs dated more than 7 days earlier and no other file in this directory. Logs record events and file paths, never document text. Menu, then Open log folder, opens this directory.
 
 When `XDG_CONFIG_HOME` or `XDG_STATE_HOME` is unset, empty, relative or contains `..`, the application uses `$HOME/.config` or `$HOME/.local/state` instead. The application creates the directories on first write.
+
+The application does not follow a symbolic link below its own two directories. `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and the `fuzzy-dedupe` directory in each may be symbolic links, so a dotfile manager can place them. The `logs` directory, `preferences.toml` and each log file must not be links, and each file must have no second hard link. Where one is, the application neither reads nor writes it: preferences start from the defaults with a logged warning and are not saved, and logging is turned off with a message on standard error.
 
 ## KEYBOARD SHORTCUTS
 
