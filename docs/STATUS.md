@@ -11,7 +11,7 @@
 - Assistive-technology support is a non-goal (NG-003). Storage, matching algorithms, and Linux package formats remain open.
 - Spec v0.13 defines the MS-0 and MS-1 exit lists; KDE Plasma 6.8.3 on Wayland is the reference desktop.
 - MS-0 is complete and closed out (PRs #9, #10).
-- `main` admission at `e86e52b`: 72 commits since `e8b3288` (66 pull request, 6 handoff), 0 unadmitted; PR #68's twelve checks were green on head `a0d32a8`.
+- `main` admission at `ba83d06`: 74 commits since `e8b3288` (67 pull request, 7 handoff), 0 unadmitted; PR #68 and PR #69 each passed all twelve checks.
 - Review gate: only an Original-mode Compare measurement satisfies the unique-text gate or sets Unique; an unknown count shows as an empty Findings cell.
 - The daily log uses the platform crate's link-refusing `DailyLogWriter`; `preferences.toml` is read once through a bounded (1 MiB), link-refusing reader.
 - `deny.toml` fails on yanked crates and unmaintained or unsound advisories (four transitive ones ignored by ID); repository-owned workflow jobs have `timeout-minutes`.
