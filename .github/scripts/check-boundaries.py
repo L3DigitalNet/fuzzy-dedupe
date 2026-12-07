@@ -600,13 +600,80 @@ def _top_level_prefix(group: list[Token]) -> list[Token]:
     return group
 
 
+def _os_cfg_names(predicate: list[Token]) -> list[str]:
+    return sorted(
+        {t.text for t in predicate if t.kind == "ident" and t.text in OS_CFG_NAMES}
+    )
+
+
+def _cfg_select_predicates(group: list[Token]) -> list[list[Token]]:
+    """Split the body of a `cfg_select!` into its arm-head predicates.
+
+    An arm is `PREDICATE => { … }` or, in expression position,
+    `PREDICATE => EXPR,`; the predicate is everything before the arm's
+    top-level `=>`, which the lexer emits as `=` then `>`. A braced body
+    ends its arm, and so does a top-level `,` after an unbraced one. Nested
+    `cfg!` or `cfg_select!` inside a body need nothing here: the caller's
+    token walk reaches them on its own.
+
+    Fails closed: any token this split cannot place in a body (a trailing
+    run with no `=>`, or expression tokens after a braced body) lands in the
+    next predicate, so a misparse can only add findings, never hide one. The
+    `_` wildcard arm needs no special case, because `_` is not in
+    OS_CFG_NAMES.
+    """
+    predicates: list[list[Token]] = []
+    current: list[Token] = []
+    in_body = False
+    # Set once an unbraced expression body has begun, so a later `{` belongs
+    # to that expression (`f({ … })`) rather than opening a braced body.
+    body_started = False
+    k = 0
+    while k < len(group):
+        tok = group[k]
+        if tok.kind == "punct" and tok.text in "([{":
+            inner_end = _group(group, k)[1]
+            if in_body and not body_started and tok.text == "{":
+                in_body = False
+                k = inner_end
+                if _is_punct(group[k] if k < len(group) else None, ","):
+                    k += 1
+                continue
+            if in_body:
+                body_started = True
+            else:
+                current.extend(group[k:inner_end])
+            k = inner_end
+            continue
+        if in_body:
+            if _is_punct(tok, ","):
+                in_body = False
+            body_started = in_body
+            k += 1
+            continue
+        nxt = group[k + 1] if k + 1 < len(group) else None
+        if _is_punct(tok, "=") and _is_punct(nxt, ">"):
+            predicates.append(current)
+            current = []
+            in_body, body_started = True, False
+            k += 2
+            continue
+        current.append(tok)
+        k += 1
+    if current:
+        predicates.append(current)
+    return predicates
+
+
 def scan_source(src: str) -> list[tuple[int, str]]:
     """Return (line, detail) for every R5 finding in one Rust source file.
 
     Sub-rules, all reported as R5:
-      5a  a `cfg(…)`, `cfg!(…)` or `cfg_attr(…)` predicate naming
-          target_os, target_family, target_vendor, target_env, unix or
-          windows;
+      5a  a `cfg(…)`, `cfg!(…)` or `cfg_attr(…)` predicate, or a
+          `cfg_select!` arm-head predicate, naming target_os,
+          target_family, target_vendor, target_env, unix or windows
+          (`cfg!` and `cfg_select!` with any delimiter; the `_` arm is
+          never a finding);
       5b  a flattened `use` path, or a `::` path anywhere else, with an
           `os` segment not followed by `raw`;
       5c  an alias of the `std` or `core` root (`use std as s`,
@@ -725,17 +792,33 @@ def scan_source(src: str) -> list[tuple[int, str]]:
         if open_at is not None:
             group, _ = _group(tokens, open_at)
             predicate = _top_level_prefix(group) if name == "cfg_attr" else group
-            named = sorted(
-                {
-                    t.text
-                    for t in predicate
-                    if t.kind == "ident" and t.text in OS_CFG_NAMES
-                }
-            )
+            named = _os_cfg_names(predicate)
             if named:
                 findings.append(
                     (tok.line, f"(5a) {name} predicate names {', '.join(named)}")
                 )
+
+        # 5a, cfg_select! (stable since Rust 1.95): each arm head is a cfg
+        # predicate, so `cfg_select! { unix => { … } _ => { … } }` branches
+        # on the OS exactly as `#[cfg(unix)]` does. Any delimiter, and any
+        # path before the name (`core::cfg_select!`), as for `cfg!`.
+        if (
+            name == "cfg_select"
+            and _is_punct(nxt, "!")
+            and after is not None
+            and after.kind == "punct"
+            and after.text in ("(", "[", "{")
+        ):
+            group, _ = _group(tokens, k + 2)
+            for predicate in _cfg_select_predicates(group):
+                named = _os_cfg_names(predicate)
+                if named:
+                    findings.append(
+                        (
+                            predicate[0].line,
+                            f"(5a) cfg_select arm predicate names {', '.join(named)}",
+                        )
+                    )
 
         # 5b outside `use`: an `os` segment in a `::` path. `os::` must be
         # followed by `raw`; `…::os` that ends the path fails outright. A

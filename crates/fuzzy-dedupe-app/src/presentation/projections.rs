@@ -224,10 +224,11 @@ pub struct VisibleRow {
 }
 
 /// The relationship filter counts (spec §10.1 Category counts): a group
-/// counts under every relation type its member rows contain, so a Mixed
-/// group adds to several. Counts follow the search, not the type filter
-/// (frame `30:2370` shows "All 0 · Same bytes 0 …" for a search without
-/// matches).
+/// counts under every relation type its search-matching member rows
+/// contain, so a Mixed group adds to several, and each count equals the
+/// groups shown with that type selected. Counts follow the search, not the
+/// type filter (frame `30:2370` shows "All 0 · Same bytes 0 …" for a
+/// search without matches).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FilterCounts {
     pub all: usize,
@@ -300,7 +301,9 @@ pub struct MemberView {
     /// `None` on the reference row, and for a counterpart without a direct
     /// match, which shows no invented score (§10.1).
     pub measurement: Option<Measurement>,
-    /// Lines of this file missing from its counterpart.
+    /// Lines of this file missing from its counterpart. `None` on the
+    /// reference row, and when the count against the counterpart is not
+    /// known, which is never the same as 0.
     pub unique: Option<u64>,
 }
 
@@ -322,7 +325,10 @@ pub fn current_reference(group: &Group, queue: &QueueState) -> Option<FileId> {
 ///
 /// Match and Unique are the link's own: the review service builds every
 /// link from the direct edge when one exists, and from the reviewed
-/// comparison when none does, which shows no invented score (§10.1).
+/// comparison when none does, which shows no invented score (§10.1). A
+/// `None` Unique on a member row means the count is not known (the review
+/// service then requires Review unique text), not that there is none, so
+/// nothing here may default it to 0.
 #[must_use]
 pub fn member_view(group: &Group, queue: &QueueState, member: &Member) -> MemberView {
     let reference = current_reference(group, queue).unwrap_or(member.file);
@@ -331,7 +337,7 @@ pub fn member_view(group: &Group, queue: &QueueState, member: &Member) -> Member
             reference,
             counterpart: Some(link.counterpart),
             measurement: link.measurement,
-            unique: Some(link.unique_lines),
+            unique: link.unique_lines,
         },
         _ => MemberView {
             reference,
@@ -462,8 +468,15 @@ pub fn findings_projection(
             continue;
         }
         counts.all += 1;
-        for kind in &p.kinds {
-            counts.by_kind[kind_index(*kind)] += 1;
+        // Per member, under the search: a chip's count is the number of
+        // groups the table shows with that chip selected, which needs a
+        // member that both matches the search and has that relation (the
+        // `passes` rule below). Rejected: the group's whole `p.kinds`, which
+        // counted a kind held only by members the search hides.
+        for kind in RELATION_KINDS {
+            if (0..group.members.len()).any(|i| search_hit[i] && p.relation[i] == Some(kind)) {
+                counts.by_kind[kind_index(kind)] += 1;
+            }
         }
         let passes = |i: usize| {
             search_hit[i]
@@ -681,12 +694,19 @@ pub fn percent(permille: u16) -> String {
 }
 
 /// The Unique cell: "4 lines", "1 line", or "—" when there are none.
+/// "—" also fills the reference row, as the captured frames show. A member
+/// row whose count against its counterpart is not known is empty, as the
+/// Match cell is for a counterpart with no direct score.
 #[must_use]
 pub fn unique_label(view: &MemberView) -> String {
-    match view.unique {
-        None | Some(0) => "—".to_owned(),
-        Some(1) => "1 line".to_owned(),
-        Some(n) => format!("{} lines", thousands(n)),
+    // "—" asserts that deleting the file loses no line (§11.4), so an
+    // unknown count must never share it: the row would claim a safety the
+    // engine has not checked, beside a Decision cell that says Review first.
+    match (view.counterpart, view.unique) {
+        (Some(_), None) => String::new(),
+        (None, _) | (_, Some(0)) => "—".to_owned(),
+        (_, Some(1)) => "1 line".to_owned(),
+        (_, Some(n)) => format!("{} lines", thousands(n)),
     }
 }
 
@@ -706,13 +726,23 @@ pub fn compare_item_label(group: &Group, view: &MemberView) -> String {
     }
 }
 
-/// Whether queueing the row first needs Review unique text, by the owner
-/// rule (2026-11-23): not byte-identical to its counterpart and a Unique
-/// count above 0.
+/// Whether queueing the member row first needs Review unique text, by the
+/// owner rule (2026-11-23): not byte-identical to its counterpart and a
+/// Unique count that is not known to be 0. It must agree with the engine's
+/// `needs_review` (`fuzzy-dedupe-engine/src/review/policy.rs`), which
+/// decides the same thing for the rows a review outcome has reported.
+///
+/// An unknown count needs review, and so does a counterpart with no direct
+/// measurement: neither proves the file loses nothing. Requiring a known
+/// count above 0 instead would show Unreviewed for a Compare-chosen
+/// counterpart the engine holds as Review first. Rows with
+/// a measurement and a known count, every scan-time row, read the same
+/// under both forms.
 fn needs_review(view: &MemberView) -> bool {
-    view.measurement
-        .is_some_and(|m| m.relation() != RelationKind::SameBytes)
-        && view.unique.is_some_and(|n| n > 0)
+    let same_bytes = view
+        .measurement
+        .is_some_and(|m| m.relation() == RelationKind::SameBytes);
+    view.counterpart.is_some() && !same_bytes && view.unique != Some(0)
 }
 
 /// A member row's Decision cell, with the precedence Reference, Queued,
@@ -791,20 +821,29 @@ pub fn queue_box(member: &Member, view: &MemberView, queue: &QueueState) -> Queu
 }
 
 /// The Size cell in binary units (spec §11.4): bytes below 1 KiB, then one
-/// decimal of KiB, MiB or GiB, rounded to nearest.
+/// decimal of KiB, MiB, GiB or TiB, rounded to nearest. Never "1024.0" of a
+/// unit below TiB: a value that rounds up to it reads as 1.0 of the next.
+///
+/// The only rounded size formatter: Queue identical copies' summary uses it too.
 #[must_use]
 pub fn size_label(bytes: u64) -> String {
-    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
+    // u128: `bytes * 10` overflows u64 for any size above u64::MAX / 10
+    // (about 1.6 EiB), which a corrupt or synthetic size can reach.
+    let wide = u128::from(bytes);
+    let mut divisor: u128 = 1024;
+    let mut tenths = (wide * 10 + divisor / 2) / divisor;
     let mut unit = 0;
-    let mut divisor: u64 = 1024;
-    while unit + 1 < UNITS.len() && bytes >= divisor * 1024 {
+    // Promote on the rounded value, not on `bytes >= 1024 * divisor`:
+    // 1,048,575 bytes is below 1 MiB but rounds to 1024.0 KiB.
+    while tenths >= 10_240 && unit + 1 < UNITS.len() {
         divisor *= 1024;
+        tenths = (wide * 10 + divisor / 2) / divisor;
         unit += 1;
     }
-    let tenths = (bytes * 10 + divisor / 2) / divisor;
     format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
 }
 
@@ -1027,6 +1066,103 @@ pub const fn refusal_text(refusal: Refusal) -> &'static str {
         Refusal::UnknownFile => "That file is not in the current results.",
         Refusal::EvidenceUnavailable | Refusal::EvidenceMismatch => {
             "The comparison changed; compare again before queueing."
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use fuzzy_dedupe_domain::{RelationKind, ScanId, ScanResults};
+    use fuzzy_dedupe_engine::fixtures::{self, ScenarioKind};
+
+    use super::{ProjectionKey, RELATION_KINDS, findings_projection, size_label};
+    use crate::presentation::state::{QueueState, SortKey};
+
+    fn scenario_results(kind: ScenarioKind) -> Arc<ScanResults> {
+        fixtures::build(kind, ScanId::new(1), fixtures::DEFAULT_SEED)
+            .expect("fixture")
+            .results
+    }
+
+    fn key(results: &ScanResults, search: &str, filter: Option<RelationKind>) -> ProjectionKey {
+        ProjectionKey {
+            scan: Some(results.scan),
+            revision: 0,
+            search: search.to_owned(),
+            match_filter: filter,
+            sort: SortKey::default(),
+            expanded: BTreeSet::new(),
+        }
+    }
+
+    /// Every chip's count equals the groups the table shows with that chip
+    /// selected, under searches that match only part of a group: each
+    /// member's own file name, in every fixture scenario.
+    #[test]
+    fn chip_counts_equal_the_groups_each_chip_shows_under_a_search() {
+        let mut partial_searches = 0;
+        for kind in [ScenarioKind::Design, ScenarioKind::Mixed] {
+            let results = scenario_results(kind);
+            let queue = QueueState::default();
+            for group in &results.groups {
+                for member in &group.members {
+                    let search = member.name.as_str();
+                    let all = findings_projection(&results, &queue, key(&results, search, None));
+                    for relation in RELATION_KINDS {
+                        let shown = findings_projection(
+                            &results,
+                            &queue,
+                            key(&results, search, Some(relation)),
+                        );
+                        assert_eq!(
+                            all.counts.of(relation),
+                            shown.shown_groups.len(),
+                            "{kind:?}, search {search:?}, chip {relation:?}"
+                        );
+                    }
+                    assert_eq!(all.counts.all, all.shown_groups.len());
+                    let hits = group
+                        .members
+                        .iter()
+                        .filter(|m| m.name.to_lowercase().contains(&search.to_lowercase()))
+                        .count();
+                    if hits < group.members.len() {
+                        partial_searches += 1;
+                    }
+                }
+            }
+        }
+        assert!(partial_searches > 0, "no search matched part of a group");
+    }
+
+    #[test]
+    fn size_label_promotes_when_rounding_reaches_1024() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = KIB * 1024;
+        const GIB: u64 = MIB * 1024;
+        const TIB: u64 = GIB * 1024;
+        let cases = [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (KIB, "1.0 KiB"),
+            (1075, "1.0 KiB"),
+            (1076, "1.1 KiB"),
+            // 1023.95 KiB rounds to 1024.0, so it reads 1.0 MiB.
+            (1_048_524, "1023.9 KiB"),
+            (1_048_525, "1.0 MiB"),
+            (MIB - 1, "1.0 MiB"),
+            (MIB, "1.0 MiB"),
+            (GIB - 1, "1.0 GiB"),
+            (TIB - 1, "1.0 TiB"),
+            (TIB, "1.0 TiB"),
+            (1024 * TIB, "1024.0 TiB"),
+            (u64::MAX, "16777216.0 TiB"),
+        ];
+        for (bytes, label) in cases {
+            assert_eq!(size_label(bytes), label, "{bytes} bytes");
         }
     }
 }

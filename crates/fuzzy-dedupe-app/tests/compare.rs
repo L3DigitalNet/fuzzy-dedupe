@@ -25,7 +25,7 @@ mod compare_workspace {
     use std::time::Duration;
 
     use egui::accesskit::Role;
-    use egui::{Event, Key, Modifiers, OutputCommand, Vec2};
+    use egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, Vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT as _, Queryable};
     use fuzzy_dedupe_app::app::adopt_scenario;
@@ -34,8 +34,9 @@ mod compare_workspace {
     use fuzzy_dedupe_app::presentation::state::{
         ColumnId, MenuKind, PresentationState, RowId, SortKey, WorkspaceState,
     };
+    use fuzzy_dedupe_app::ui::theme::Zoom;
     use fuzzy_dedupe_app::ui::widgets::dialog_host;
-    use fuzzy_dedupe_app::ui::{glyphs, shell, theme};
+    use fuzzy_dedupe_app::ui::{compare, glyphs, shell, theme};
     use fuzzy_dedupe_domain::{
         FileId, GroupId, MemberDecision, QueueOrigin, Refusal, RelationKind, ScanResults,
     };
@@ -1042,5 +1043,82 @@ mod compare_workspace {
         assert_eq!(decisions.get(&rev).copied(), rev_before);
         assert!(!state(&h).queue.is_queued(target));
         assert!(!state(&h).queue.is_queued(counterpart));
+    }
+
+    // ── Menus close from their own button (issue #66, ledger 9) ─────────
+
+    /// A user's click: the press and the release in separate frames, with
+    /// the rig's dispatch running between them. kittest's `click` sends
+    /// both in one frame, which hides a close on the press that the
+    /// release then undoes.
+    fn physical_click(h: &mut Ui, pos: Pos2) {
+        h.input_mut().events.push(Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.step();
+            h.step();
+        }
+        settle(h);
+    }
+
+    /// Opens `kind` with a click on the button named `label`, closes it
+    /// with a second click there, then reopens it and closes it with a
+    /// press on the status bar's empty right end.
+    #[track_caller]
+    fn toggles(h: &mut Ui, label: &str, kind: MenuKind) {
+        let button = h.get_by_role_and_label(Role::Button, label).rect().center();
+        physical_click(h, button);
+        assert_eq!(state(h).dialog.menu(), Some(kind), "a click opens {label}");
+        physical_click(h, button);
+        assert_eq!(
+            state(h).dialog.menu(),
+            None,
+            "a second click closes {label}"
+        );
+        settle(h);
+        assert_eq!(state(h).dialog.menu(), None, "{label} stays closed");
+        physical_click(h, button);
+        assert_eq!(state(h).dialog.menu(), Some(kind), "{label} reopens");
+        let size = h.ctx.content_rect().size();
+        physical_click(h, Pos2::new(size.x - 4.0, size.y - 4.0));
+        assert_eq!(
+            state(h).dialog.menu(),
+            None,
+            "a press elsewhere closes {label}"
+        );
+    }
+
+    #[test]
+    fn compare_workspace_menus_close_from_their_own_button() {
+        let mut h = launch_design();
+        open_design_pair(&mut h);
+        let model = aligned(&h);
+        toggles(
+            &mut h,
+            &only_in("B", model.only_in_b.count()),
+            MenuKind::OnlyIn { b: true },
+        );
+        toggles(
+            &mut h,
+            &only_in("A", model.only_in_a.count()),
+            MenuKind::OnlyIn { b: false },
+        );
+    }
+
+    #[test]
+    fn compare_workspace_more_actions_closes_from_its_own_button() {
+        // 1024 × 600 at 200% is narrow enough that the toolbar overflows
+        // into More actions (`conform_compare`).
+        let mut h = launch(ScenarioKind::Design, Vec2::new(1024.0, 600.0));
+        theme::apply_zoom(&h.ctx, Zoom::from_percent(200).expect("on the zoom grid"));
+        settle(&mut h);
+        open_design_pair(&mut h);
+        toggles(&mut h, compare::MORE_ACTIONS_NAME, MenuKind::Actions);
     }
 }

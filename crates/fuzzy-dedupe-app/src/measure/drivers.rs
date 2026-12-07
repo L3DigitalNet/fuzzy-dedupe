@@ -41,7 +41,7 @@ use fuzzy_dedupe_domain::{
     RelationKind, RulesRevision, ScanFolder, ScanId, ScanSetup,
 };
 use fuzzy_dedupe_engine::fixtures::{self, ScenarioKind};
-use fuzzy_dedupe_engine::service::{EngineRequest, ReviewCommand, StartScan};
+use fuzzy_dedupe_engine::service::{EngineRequest, StartScan};
 
 use super::{FrameEvents, MeasureScenario};
 use crate::presentation::commands::UiIntent;
@@ -136,7 +136,7 @@ impl T3Subjects {
         let results = &scenario.results;
         let unique_text = results.groups.iter().find_map(|group| {
             group.members.iter().find_map(|member| {
-                let link = member.link().filter(|link| link.unique_lines > 0)?;
+                let link = member.link().filter(|link| link.unique_lines > Some(0))?;
                 let counterpart = group.member(link.counterpart)?;
                 Some(UniqueTextSubject {
                     scan: results.scan,
@@ -187,7 +187,7 @@ pub enum PopupOpener {
     Chord(Modifiers, Key),
     /// No global chord reaches it: the app's own `UiIntent::OpenDialog`, as
     /// the control that opens it pushes, with a subject from the startup
-    /// data ([`T3Subjects`]).
+    /// data (`T3Subjects`).
     Intent,
 }
 
@@ -469,18 +469,11 @@ impl Driver {
         match self.scan {
             ScanStep::StartAt(at) if elapsed >= at => {
                 self.scan = ScanStep::Requested;
-                (
-                    vec![
-                        // As New scan's Start scan does, minus the
-                        // preference writes (see the module docs).
-                        UiIntent::Review {
-                            command: ReviewCommand::ClearForNewScan,
-                            invoker: None,
-                        },
-                        UiIntent::Submit(EngineRequest::StartScan(t4_start())),
-                    ],
-                    false,
-                )
+                // The intent New scan's Start scan pushes, minus the
+                // preference writes (see the module docs), so the run takes
+                // the user's path: the review is cleared only once the
+                // engine admits the start.
+                (vec![UiIntent::StartNewScan(t4_start())], false)
             }
             ScanStep::Running {
                 scan,

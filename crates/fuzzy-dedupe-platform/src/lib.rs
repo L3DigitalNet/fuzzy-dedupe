@@ -20,6 +20,8 @@
 //!   directories;
 //! - [`log_retention`]: age-based expiry of the application's own logs
 //!   (plan D-015);
+//! - [`log_writer`]: the daily log file writer, which opens each file
+//!   through [`app_files`];
 //! - [`fonts`]: fontconfig fallback fonts for scripts the embedded faces lack.
 //!
 //! No-mutation confinement (plan C-09): `app_files`, `log_retention` and
@@ -34,5 +36,6 @@ pub mod app_files;
 pub mod dirs;
 pub mod fonts;
 pub mod log_retention;
+pub mod log_writer;
 pub mod open;
 pub mod picker;

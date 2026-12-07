@@ -294,7 +294,7 @@ impl Builder {
                         counterpart,
                         basis: CounterpartBasis::Rule,
                         measurement: found.and_then(|e| e.measurement_from(*file)),
-                        unique_lines: found.and_then(|e| e.unique_lines_of(*file)).unwrap_or(0),
+                        unique_lines: found.and_then(|e| e.unique_lines_of(*file)),
                     })
                 };
                 let folder = folder_display(&self.setup, attr);

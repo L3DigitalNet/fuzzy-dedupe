@@ -398,7 +398,15 @@ impl ValidationBoard {
     /// move; that is [`ValidationBoard::validate_and_commit`]'s job.
     #[must_use]
     pub fn current(&self) -> Option<PublishedValidation> {
-        lock(&self.0).current.clone()
+        let current = lock(&self.0).current.clone();
+        #[cfg(test)]
+        if let Some(published) = &current {
+            crate::cleanup_sim::seam::fire(
+                crate::cleanup_sim::seam::Point::BoardReleased,
+                published.view.scan,
+            );
+        }
+        current
     }
 
     /// Runs `commit` against the current view while no review change can be
@@ -413,7 +421,32 @@ impl ValidationBoard {
     ) -> Option<(u64, R)> {
         let inner = lock(&self.0);
         let published = inner.current.as_ref()?;
-        Some((published.revision, commit(published)))
+        #[cfg(test)]
+        let scan = published.view.scan;
+        let result = (published.revision, commit(published));
+        drop(inner);
+        #[cfg(test)]
+        crate::cleanup_sim::seam::fire(crate::cleanup_sim::seam::Point::BoardReleased, scan);
+        Some(result)
+    }
+
+    /// Publishes the current view changed by `change`, as a review command
+    /// would, without the review service: the cleanup run tests land a
+    /// change at an exact point with it. Does nothing when no view is
+    /// published.
+    #[cfg(test)]
+    pub(crate) fn amend(&self, change: impl FnOnce(&mut ValidationView)) {
+        let mut inner = lock(&self.0);
+        let Some(current) = inner.current.as_ref() else {
+            return;
+        };
+        let mut view = (*current.view).clone();
+        change(&mut view);
+        inner.revision += 1;
+        inner.current = Some(PublishedValidation {
+            revision: inner.revision,
+            view: Arc::new(view),
+        });
     }
 
     /// Applies a review change and publishes its resulting view in one
@@ -1410,8 +1443,10 @@ mod tests {
         }
     }
 
-    /// Long enough for a loaded CI runner; a passing test never waits it.
-    const PATIENCE: Duration = Duration::from_secs(10);
+    /// A hang guard, never a measure: a passing test never waits it, and
+    /// spec §11.9 keeps performance out of CI, so it is generous enough for
+    /// any loaded runner.
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     /// An engine over [`FakeModules`] answering `answer`, and its call log.
     fn engine(config: EngineConfig, answer: Result<(), NotImplemented>) -> (Engine, CallLog) {
@@ -1632,13 +1667,16 @@ mod tests {
             );
         }
         assert!(engine.pending_controls() <= 1, "repeated cancels coalesce");
-        // The slot, not the log, is the deadline's measure: the dispatcher
-        // may hand over an early cancel while later ones re-arm the slot.
-        let taken_by = Instant::now() + Duration::from_secs(1);
+        // The slot, not the log, shows the cancellation was taken: the
+        // dispatcher may hand over an early cancel while later ones re-arm
+        // the slot. Taking it at all while the event queue stays full is
+        // the property; how fast is a performance claim (§11.9), so the
+        // deadline is only a hang guard.
+        let taken_by = Instant::now() + PATIENCE;
         while engine.pending_controls() > 0 {
             assert!(
                 Instant::now() < taken_by,
-                "the dispatcher did not take the cancellation within 1 s"
+                "the dispatcher never took the cancellation"
             );
             std::thread::yield_now();
         }
@@ -1649,9 +1687,25 @@ mod tests {
         assert!(events.is_full(), "the event queue stayed full throughout");
     }
 
+    /// Submits a comparison job and waits until the dispatcher handled it.
+    /// A control admitted before it is taken no later than the job: the
+    /// wake is sent before the job, `wait` prefers the wake, and every pass
+    /// takes the pending controls before its job. So once the barrier is in
+    /// the log, every control admitted earlier is in it too, and a stray
+    /// one would show without waiting on a clock.
+    fn barrier(engine: &mut Engine, log: &CallLog) {
+        let Job::LoadComparison { comparison, .. } = comparison_job(0) else {
+            unreachable!("comparison_job builds a comparison")
+        };
+        let Ok(Origin::Request(id)) = engine.submit(EngineRequest::LoadComparison(comparison))
+        else {
+            panic!("LoadComparison admitted")
+        };
+        assert!(log.wait_for(PATIENCE, |c| *c == Call::Load(id)));
+    }
+
     #[test]
     fn a_live_cancellation_survives_a_flood_of_unknown_ones() {
-        let settle = Duration::from_millis(300);
         let (mut engine, log) = engine(EngineConfig::default(), Ok(()));
         let Ok(Origin::Scan(live)) = engine.submit(start_scan()) else {
             panic!("StartScan admitted")
@@ -1671,7 +1725,7 @@ mod tests {
         }
         assert!(engine.pending_controls() <= 1, "only the live scan is held");
         assert!(log.wait_for(PATIENCE, |c| *c == Call::Cancel(live)));
-        std::thread::sleep(settle);
+        barrier(&mut engine, &log);
         let cancels: Vec<Call> = log
             .calls()
             .into_iter()
@@ -1699,7 +1753,7 @@ mod tests {
             );
         }
         assert!(log.wait_for(PATIENCE, |c| *c == Call::Stop(plan)));
-        std::thread::sleep(settle);
+        barrier(&mut engine, &log);
         let stops: Vec<Call> = log
             .calls()
             .into_iter()

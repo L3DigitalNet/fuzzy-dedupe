@@ -30,10 +30,12 @@
 //! keeps no copy, so a menu the host closes or swaps is drawn closed or
 //! swapped on the next frame. What the slot cannot hold (a row menu's
 //! anchor, whether the menu has drawn yet, Choose columns… expanded) is
-//! [`MenuLocal`], egui temporary data that resets whenever the slot holds
+//! `MenuLocal`, egui temporary data that resets whenever the slot holds
 //! no Findings menu. Every menu item first closes the overlay, then sends
 //! its own intent, so the dialog host's focus return and a following popup
-//! see a closed menu.
+//! see a closed menu. A press anywhere outside an open menu closes it,
+//! except on the menu's own button, whose click closes it instead
+//! (`draw_menu`), so the button toggles its menu.
 //!
 //! Interpretations recorded for review:
 //! - 01c places the discovery-problem notice in the status bar, which is
@@ -1232,6 +1234,18 @@ fn default_anchor(ctx: &egui::Context, kind: MenuKind) -> egui::Pos2 {
     .unwrap_or(egui::Pos2::ZERO)
 }
 
+/// The button that opens menu `kind` and, while it is open, closes it: the
+/// toolbar button, or for a member's row menu that row's ⋯ (however the
+/// menu was opened). A group row has no ⋯.
+fn menu_invoker(kind: MenuKind) -> Option<Id> {
+    match kind {
+        MenuKind::Actions => Some(actions_button_id()),
+        MenuKind::Sort => Some(sort_button_id()),
+        MenuKind::Row(RowId::Member { file, .. }) => Some(grouped_table::row_menu_button_id(file)),
+        MenuKind::Row(RowId::Group(_)) | MenuKind::Main | MenuKind::OnlyIn { .. } => None,
+    }
+}
+
 /// Draws the Findings menu the overlay slot holds, if it holds one.
 fn draw_menu(ui: &Ui, cx: &mut WorkspaceCx<'_>, intents: &mut IntentQueue, palette: &Palette) {
     let ctx = ui.ctx().clone();
@@ -1297,14 +1311,25 @@ fn draw_menu(ui: &Ui, cx: &mut WorkspaceCx<'_>, intents: &mut IntentQueue, palet
             });
         });
     local.drawn = true;
-    // A press outside the menu closes it, as a menu does.
+    // A press outside the menu closes it, as a menu does, except a press on
+    // the menu's own button: the click that press starts closes the menu
+    // instead. Closing on that press too would let its release click the
+    // button with the menu already closed, which asks for the menu again,
+    // so the button could never close its own menu. The button's own
+    // click handler cannot close it either: it reacts only while
+    // `WorkspaceCx::input_enabled`, which an open menu turns off.
+    let invoker = menu_invoker(kind).and_then(|id| ctx.read_response(id));
     let pressed_outside = ctx.input(|i| {
         i.pointer.any_pressed()
-            && i.pointer
-                .interact_pos()
-                .is_some_and(|pos| !area.response.rect.contains(pos))
+            && i.pointer.interact_pos().is_some_and(|pos| {
+                !area.response.rect.contains(pos)
+                    && !invoker
+                        .as_ref()
+                        .is_some_and(|button| button.interact_rect.contains(pos))
+            })
     });
-    if pressed_outside && !local.closed {
+    let invoker_clicked = invoker.is_some_and(|button| button.clicked());
+    if (pressed_outside || invoker_clicked) && !local.closed {
         close_menu(&mut local, intents);
     }
     ctx.data_mut(|d| {

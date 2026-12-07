@@ -30,6 +30,7 @@ use fuzzy_dedupe_engine::compare::{
     AlignedComparison, Comparison, ComparisonOutcome, ComparisonRequest, Unavailable,
 };
 use fuzzy_dedupe_engine::review::ForecastFacts;
+use fuzzy_dedupe_engine::service::SubmitError;
 
 use crate::ui::dialogs::DialogDraft;
 use crate::ui::theme::Zoom;
@@ -496,8 +497,22 @@ pub struct DialogState {
     /// Focus to restore on the next frame, set when an overlay closes.
     pub restore_focus: Option<egui::Id>,
     /// Folders the picker returned for the open popup (New scan's + Add
-    /// folder), waiting for the popup to take them.
-    pub picked_folders: Option<Vec<PathBuf>>,
+    /// folder), each already checked for existence, waiting for the popup
+    /// to take them.
+    pub picked_folders: Option<Vec<PickedFolder>>,
+}
+
+/// One folder the picker returned, with whether it was a directory when
+/// the pick arrived.
+///
+/// The existence probe runs where the pick is delivered
+/// (`commands::probe_picked`, from `Services::poll`), never in the popup:
+/// a metadata call on a slow or dead network mount must not stall a frame
+/// (spec §5.2), and the popup only sees the pick while drawing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedFolder {
+    pub path: PathBuf,
+    pub exists: bool,
 }
 
 impl DialogState {
@@ -700,7 +715,8 @@ pub struct ScanState {
 /// stopped and finished states.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CleanupPhase {
-    /// No plan requested.
+    /// No plan admitted yet. A refused request leaves whatever phase was
+    /// current; [`OperationState::refused`] records the refusal.
     #[default]
     Idle,
     /// `BuildCleanupPlan` admitted; waiting for `PlanBuilt`.
@@ -737,6 +753,38 @@ pub struct OperationState {
     /// The last ended run: final items, the per-item journal (Show journal)
     /// and, through [`RunReport::summary`], "N moved · N failed".
     pub report: Option<Arc<RunReport>>,
+    /// Which of Review cleanup's requests (`BuildCleanupPlan` or
+    /// `ExecuteApprovedPlan`) the engine refused last and why, until a later
+    /// one of the two is admitted or Review cleanup opens again.
+    ///
+    /// Written only by `commands::settle_submit`, the one place that sees
+    /// the submit result: a refusal changes no other field here, because the
+    /// engine admitted nothing, so [`Self::phase`] alone cannot tell "asked
+    /// and refused" from "asked and waiting". Review cleanup reads it to say
+    /// the plan was not built instead of "Building the cleanup plan…", or
+    /// that a confirmed run did not start, and to offer the confirmation
+    /// again. Rejected: keeping it in the popup's draft, which is created by
+    /// the popup's `open` before the request it pushes is dispatched and
+    /// never sees the answer.
+    pub refused: Option<CleanupRefusal>,
+}
+
+/// One refused Review cleanup request ([`OperationState::refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanupRefusal {
+    pub request: RefusedRequest,
+    pub error: SubmitError,
+}
+
+/// The Review cleanup request a [`CleanupRefusal`] answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusedRequest {
+    /// `BuildCleanupPlan`: no plan was built.
+    Plan,
+    /// `ExecuteApprovedPlan` for this revision: the run did not start and
+    /// the plan is still unconfirmed in the engine, so confirming it again
+    /// can start it.
+    Execute(PlanRevision),
 }
 
 impl OperationState {
@@ -786,6 +834,11 @@ impl ThemeOverride {
 
 /// Window geometry remembered across runs. No position: Wayland lets an
 /// application neither read nor set it (DR-009).
+///
+/// `width` and `height` are zoom-independent: points at zoom 1.0, which are
+/// logical pixels, so the window keeps its physical size across a restart
+/// at any zoom. `app::record_window` writes them and `app::viewport_for`
+/// restores them; both ends must agree on this unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowPreference {
     pub width: f32,

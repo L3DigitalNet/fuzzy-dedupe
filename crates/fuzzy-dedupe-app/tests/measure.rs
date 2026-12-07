@@ -184,9 +184,7 @@ mod measure {
             for intent in self.hook.take_intents() {
                 let answer = match &intent {
                     UiIntent::OpenCompare { .. } => Some((3, Answer::Comparison)),
-                    UiIntent::Submit(EngineRequest::StartScan(_)) => {
-                        Some((1, Answer::Started(ScanId::new(7))))
-                    }
+                    UiIntent::StartNewScan(_) => Some((1, Answer::Started(ScanId::new(7)))),
                     UiIntent::Submit(EngineRequest::CancelScan(_)) => {
                         Some((5, Answer::Ended(ScanEnd::Partial)))
                     }
@@ -719,7 +717,10 @@ mod measure {
                             .and_then(|m| m.link())
                             .expect("target is a member");
                         assert_eq!(link.counterpart, subject.counterpart);
-                        assert!(link.unique_lines > 0, "a pair with unique text");
+                        assert!(
+                            link.unique_lines.is_some_and(|n| n > 0),
+                            "a pair with unique text"
+                        );
                         assert_eq!(
                             Some(subject.comparison(CompareMode::Original)),
                             commands::comparison_request(

@@ -44,6 +44,60 @@
 
 mod run;
 
+/// Test-only observation points of a run and of the validation board, so a
+/// test can land a review change exactly where the board's lock is
+/// released and check what the run committed around it. Compiled only
+/// under `cfg(test)`; production builds have no hook and no call.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use fuzzy_dedupe_domain::{FileId, ScanId};
+
+    /// Where a hook is called, on the thread that got there.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// A run set `file` to `Validating` and has not read the board for
+        /// it yet.
+        Checking(FileId),
+        /// A run decided `file`'s move against a view that authorized it:
+        /// the commit.
+        Committed(FileId),
+        /// The board's lock was released after a read of a view of this
+        /// scan (`current` or `validate_and_commit`); no lock is held.
+        BoardReleased,
+    }
+
+    type Hook = Arc<dyn Fn(Point, ScanId) + Send + Sync>;
+
+    /// One process-wide hook. Tests that install one hold `SERIAL` and
+    /// filter on a scan ID no other test uses, because unit tests share
+    /// the process.
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn fire(point: Point, scan: ScanId) {
+        // Cloned out, so a hook that touches the board never runs while
+        // `HOOK` is held.
+        let hook = lock(&HOOK).clone();
+        if let Some(hook) = hook {
+            hook(point, scan);
+        }
+    }
+
+    pub(crate) fn install(hook: Option<Hook>) {
+        *lock(&HOOK) = hook;
+    }
+
+    pub(crate) fn serial() -> MutexGuard<'static, ()> {
+        lock(&SERIAL)
+    }
+}
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -64,9 +118,10 @@ pub enum CleanupEvent {
     /// The run ended, or a stop withdrew a plan before it ran. After a stop,
     /// a change, a failure or an uncertain outcome, `revised` holds the
     /// remaining items under a new revision for re-confirmation; it is
-    /// `None` when no item is left to confirm, or when a newer plan
-    /// superseded this one. `report` backs the finished summary and Show
-    /// journal.
+    /// `None` when no item is left to confirm, when a newer plan superseded
+    /// this one, or when the review service no longer holds the plan's scan
+    /// (the run then changed no item, and every item is reported as it was
+    /// built). `report` backs the finished summary and Show journal.
     RunEnded {
         revised: Option<Arc<CleanupPlan>>,
         report: Arc<RunReport>,

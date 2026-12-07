@@ -51,7 +51,25 @@
 //! [`LogDate::today_utc`] so both sides count days in the same time base.
 //! A roller configured with any other prefix, suffix or format makes every
 //! log "non-matching", so logs would silently never expire.
+//! [`DailyLogWriter`](crate::log_writer::DailyLogWriter), the link-refusing
+//! writer meant to replace that roller, names its files with
+//! [`log_file_name`] and dates them with [`LogDate::today_utc`], so it meets
+//! this contract by construction.
+//!
+//! Second, narrower deletion scope: the app-owned writer's own temporary
+//! files. [`AppFiles::write_atomic`](crate::app_files::AppFiles::write_atomic)
+//! may not delete (C-09), yet must not leave its temporary file behind on a
+//! failure, so it calls the crate-private `remove_writer_temp` and
+//! `sweep_writer_temps` here. They delete an entry only when its name has
+//! exactly the writer's temporary shape for the target being written
+//! (`.<target>.<digits>.<digits>.tmp`, `is_writer_temp_name`), the
+//! directory holding it is a real directory, and the entry is a regular
+//! file with one hard link, all judged without following a link. A link at
+//! such a name is kept, so its target is never touched. Being
+//! crate-private, they cannot be aimed anywhere by code outside this crate;
+//! the writer calls them only on a parent directory it has just checked.
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -332,4 +350,144 @@ pub fn expire_logs(dirs: &AppDirs, today: LogDate) -> Result<ExpiryReport, Expir
     report.deleted.sort();
     report.failed.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(report)
+}
+
+/// Whether `name` is one of the app-owned writer's temporary names for
+/// `target`: `.<target>.<pid>.<seq>.tmp` with both numbers ASCII digits.
+/// Counterpart of `app_files::temp_name`; the two must agree.
+pub(crate) fn is_writer_temp_name(target: &OsStr, name: &OsStr) -> bool {
+    let numbers = name
+        .as_encoded_bytes()
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(target.as_encoded_bytes()))
+        .and_then(|rest| rest.strip_prefix(b"."))
+        .and_then(|rest| rest.strip_suffix(b".tmp"));
+    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    !target.is_empty()
+        && numbers
+            .and_then(|n| {
+                let dot = n.iter().position(|&b| b == b'.')?;
+                Some((&n[..dot], &n[dot + 1..]))
+            })
+            .is_some_and(|(pid, seq)| digits(pid) && digits(seq))
+}
+
+/// The entry at `path` is a regular file with one hard link, judged without
+/// following a link.
+fn is_plain_entry(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(meta.file_type().is_file() && crate::app_files::link_count(&meta) == 1)
+}
+
+/// Remove the writer's temporary file `name` for `target` from `dir`.
+///
+/// Refuses, with nothing removed, when `name` is not in the writer's
+/// temporary shape for `target`, `dir` is not a real directory, or the
+/// entry is not a plain regular file (a link, including one planted at a
+/// temporary name, is kept). `remove_file` unlinks the entry itself and
+/// never follows a final link, so a lost same-user race (out of scope, see
+/// the module header) can remove at most a link.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writer cleanup: removes only the app-owned writer's own temporary file in a checked app directory (C-09 allowlist)"
+)]
+pub(crate) fn remove_writer_temp(dir: &Path, target: &OsStr, name: &OsStr) -> io::Result<()> {
+    let refused = |what: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, what.to_owned()));
+    if !is_writer_temp_name(target, name) {
+        return refused("not a temporary file name of the app-owned writer");
+    }
+    if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return refused("the directory is a link or not a directory");
+    }
+    let path = dir.join(name);
+    if !is_plain_entry(&path)? {
+        return refused("the entry is a link or not a plain file");
+    }
+    std::fs::remove_file(&path)
+}
+
+/// Remove every temporary file of the writer for `target` in `dir` last
+/// modified at or before `cutoff`, best effort: an entry that cannot be
+/// inspected or removed is kept, and the count of removed files returned.
+pub(crate) fn sweep_writer_temps(dir: &Path, target: &OsStr, cutoff: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !is_writer_temp_name(target, &name) {
+            continue;
+        }
+        // `symlink_metadata`, so a link's own timestamp is read, and the
+        // removal below refuses the link anyway.
+        let stale = std::fs::symlink_metadata(dir.join(&name))
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified <= cutoff);
+        if stale && remove_writer_temp(dir, target, &name).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use super::{is_writer_temp_name, remove_writer_temp, sweep_writer_temps};
+
+    #[test]
+    fn writer_temp_names_match_only_the_writer_shape() {
+        let target = OsStr::new("preferences.toml");
+        for name in [".preferences.toml.123.0.tmp", ".preferences.toml.1.99.tmp"] {
+            assert!(is_writer_temp_name(target, OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "preferences.toml",
+            ".preferences.toml.tmp",
+            ".preferences.toml.123.tmp",
+            ".preferences.toml.1.2.3.tmp",
+            ".preferences.toml.a.0.tmp",
+            ".preferences.toml..0.tmp",
+            ".preferences.toml.1..tmp",
+            ".other.toml.1.0.tmp",
+            ".preferences.toml.1.0.tmp.bak",
+            "fuzzy-dedupe.2026-01-01.log",
+        ] {
+            assert!(!is_writer_temp_name(target, OsStr::new(name)), "{name}");
+        }
+        assert!(!is_writer_temp_name(
+            OsStr::new(""),
+            OsStr::new("..1.0.tmp")
+        ));
+    }
+
+    #[test]
+    fn a_link_at_a_temporary_name_is_kept() {
+        // Committed fixture (see fixtures/README.md): a symbolic link named
+        // like a stale temporary file of `preferences.toml`. A regression
+        // would delete the link from the source checkout, which `git
+        // status` then shows; the decoy it points at is never opened.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/linked-temp");
+        let dir = base.join("config");
+        let link = dir.join(".preferences.toml.1.0.tmp");
+        let meta = std::fs::symlink_metadata(&link).expect("fixture link present");
+        assert!(meta.file_type().is_symlink(), "fixture must be a link");
+        let decoy = std::fs::read(base.join("decoy.toml")).expect("read decoy");
+
+        let target = OsStr::new("preferences.toml");
+        let far_future = SystemTime::now() + Duration::from_hours(365 * 24);
+        assert_eq!(sweep_writer_temps(&dir, target, far_future), 0);
+        assert!(remove_writer_temp(&dir, target, link.file_name().expect("name")).is_err());
+
+        let meta = std::fs::symlink_metadata(&link).expect("link still present");
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read(base.join("decoy.toml")).expect("read decoy"),
+            decoy
+        );
+    }
 }

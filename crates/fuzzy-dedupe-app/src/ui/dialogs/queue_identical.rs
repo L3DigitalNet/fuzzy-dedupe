@@ -43,6 +43,7 @@ use fuzzy_dedupe_engine::review::{IdenticalForecast, forecast as eligibility};
 use fuzzy_dedupe_engine::service::ReviewCommand;
 
 use crate::presentation::commands::UiIntent;
+use crate::presentation::projections::size_label;
 use crate::presentation::state::{DialogSubject, QueueState};
 use crate::ui::dialogs::{DialogCx, DialogResponse};
 use crate::ui::glyphs;
@@ -274,27 +275,6 @@ pub fn forecast(
     eligibility::queue_identical(results, scope, queue)
 }
 
-/// A size in binary units, one decimal, rounded to nearest (spec §11.4
-/// Size): "12.8 KiB", "1.8 MiB"; below 1 KiB, whole bytes.
-#[must_use]
-pub fn binary_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut unit: u128 = 1024;
-    for (i, name) in UNITS.iter().enumerate() {
-        let tenths = (u128::from(bytes) * 10 + unit / 2) / unit;
-        // Promote when rounding reaches 1024.0 of this unit, so 1,048,575
-        // bytes reads "1.0 MiB", never "1024.0 KiB".
-        if tenths < 10_240 || i == UNITS.len() - 1 {
-            return format!("{}.{} {name}", tenths / 10, tenths % 10);
-        }
-        unit *= 1024;
-    }
-    unreachable!("the last unit always returns")
-}
-
 fn files(n: usize) -> String {
     if n == 1 {
         "1 file".to_owned()
@@ -319,7 +299,7 @@ fn summary(forecast: &IdenticalForecast) -> String {
         "{} in {} will be queued · {}",
         files(forecast.files.len()),
         groups(forecast.groups),
-        binary_size(forecast.bytes)
+        size_label(forecast.bytes)
     )
 }
 
@@ -405,15 +385,18 @@ pub(crate) fn footer_row(
 
 #[cfg(test)]
 mod tests {
-    use super::binary_size;
+    use super::size_label;
 
+    /// The summary states its size with the Findings Size-cell formatter,
+    /// so the popup and the table agree on every value; 1,048,575 bytes is
+    /// the case that must promote to "1.0 MiB" rather than "1024.0 KiB".
     #[test]
-    fn binary_size_uses_binary_units_rounded_to_a_tenth() {
-        assert_eq!(binary_size(0), "0 B");
-        assert_eq!(binary_size(1023), "1023 B");
-        assert_eq!(binary_size(1024), "1.0 KiB");
-        assert_eq!(binary_size(13_108), "12.8 KiB");
-        assert_eq!(binary_size(1_048_575), "1.0 MiB");
-        assert_eq!(binary_size(1_887_437), "1.8 MiB");
+    fn summary_size_uses_binary_units_rounded_to_a_tenth() {
+        assert_eq!(size_label(0), "0 B");
+        assert_eq!(size_label(1023), "1023 B");
+        assert_eq!(size_label(1024), "1.0 KiB");
+        assert_eq!(size_label(13_108), "12.8 KiB");
+        assert_eq!(size_label(1_048_575), "1.0 MiB");
+        assert_eq!(size_label(1_887_437), "1.8 MiB");
     }
 }

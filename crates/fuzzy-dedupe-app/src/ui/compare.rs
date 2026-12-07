@@ -636,7 +636,7 @@ fn fit_toolbar(ui: &Ui, view: Option<&CompareView>) -> ToolbarFit {
 
 /// The narrowest budget in which the toolbar shows every item, ‹ Findings
 /// included, with nothing dropped or moved into More actions
-/// ([`ToolbarFit::All`]): the minimum `shell::toolbar_row` keeps beside the
+/// (`ToolbarFit::All`): the minimum `shell::toolbar_row` keeps beside the
 /// full Review cleanup label before it shortens that label (see its
 /// contract). Frame `29:3648` is the case where it does not fit.
 #[must_use]
@@ -706,7 +706,7 @@ fn more_button(ui: &mut Ui, palette: &Palette) -> Response {
 /// menu" secondary actions move into. Findings draws the same kind for its
 /// own Actions ▾; the two never meet, because each view draws only while
 /// it is the workspace and the slot is closed by the host's Esc, an outside
-/// press, or an item. Rejected: a Compare-only `MenuKind` variant, which
+/// press, the More button, or an item. Rejected: a Compare-only `MenuKind` variant, which
 /// every exhaustive match on the kind (Findings' menu drawer among them)
 /// would have to learn.
 fn overflow_menu(
@@ -727,9 +727,8 @@ fn overflow_menu(
     let drawn_key = Id::unique("fd.compare.more_drawn");
     let mut first = ctx.data(|d| d.get_temp::<bool>(drawn_key)).is_none();
     ctx.data_mut(|d| d.insert_temp(drawn_key, true));
-    let anchor = ctx
-        .read_response(more_id())
-        .map_or(Rect::NOTHING, |r| r.rect);
+    let button = ctx.read_response(more_id());
+    let anchor = button.as_ref().map_or(Rect::NOTHING, |r| r.rect);
     let frame = egui::Frame::new()
         .fill(palette.color(Token::Surface))
         .stroke(Stroke::new(theme::BORDER_WIDTH, palette.color(Token::Line)))
@@ -782,13 +781,17 @@ fn overflow_menu(
                 }
             });
         });
+    // A press outside the menu and its button closes it. On the button the
+    // click closes it, here: the button's own handler reacts only while
+    // `WorkspaceCx::input_enabled`, which this open menu turns off (see
+    // `only_in_menu`).
     let pressed_outside = ctx.input(|i| {
         i.pointer.any_pressed()
             && i.pointer
                 .interact_pos()
                 .is_some_and(|pos| !area.response.rect.contains(pos) && !anchor.contains(pos))
     });
-    if pressed_outside {
+    if pressed_outside || button.is_some_and(|r| r.clicked()) {
         intents.push(UiIntent::CloseOverlay);
     }
     chosen
@@ -1648,9 +1651,8 @@ fn only_in_menu(
     let drawn_key = Id::unique("fd.compare.menu_drawn");
     let mut first = ctx.data(|d| d.get_temp::<bool>(drawn_key)) != Some(b);
     ctx.data_mut(|d| d.insert_temp(drawn_key, b));
-    let anchor = ctx
-        .read_response(only_in_id(b))
-        .map_or(Rect::NOTHING, |r| r.rect);
+    let button = ctx.read_response(only_in_id(b));
+    let anchor = button.as_ref().map_or(Rect::NOTHING, |r| r.rect);
     let frame = egui::Frame::new()
         .fill(palette.color(Token::Surface))
         .stroke(Stroke::new(theme::BORDER_WIDTH, palette.color(Token::Line)))
@@ -1703,15 +1705,20 @@ fn only_in_menu(
                 }
             });
         });
-    // A press outside the menu and its button closes it; on the button the
-    // button's own toggle closes it.
+    // A press outside the menu and its button closes it. On the button the
+    // click closes it, here, not the button's own handler: that pushes
+    // `ToggleMenu` only while `WorkspaceCx::input_enabled`, which this open
+    // menu turns off, so the click was dropped and the button could not
+    // close its own menu. Closing on the press as well is rejected: the
+    // release would then click the button with the menu already closed
+    // and open it again.
     let pressed_outside = ctx.input(|i| {
         i.pointer.any_pressed()
             && i.pointer
                 .interact_pos()
                 .is_some_and(|pos| !area.response.rect.contains(pos) && !anchor.contains(pos))
     });
-    if pressed_outside {
+    if pressed_outside || button.is_some_and(|r| r.clicked()) {
         intents.push(UiIntent::CloseOverlay);
     }
 }

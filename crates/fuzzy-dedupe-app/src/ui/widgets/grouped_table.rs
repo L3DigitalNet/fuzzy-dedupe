@@ -24,7 +24,7 @@
 //! table's own scroll area (the one `egui_table` creates) on every frame
 //! the table draws, and is applied to that scroll area once, on the first
 //! frame the table draws after a frame it did not draw. See
-//! [`ScrollProbe`] for how the scroll area is reached and when a restored
+//! `ScrollProbe` for how the scroll area is reached and when a restored
 //! offset shows.
 //!
 //! Column widths: `FindingsState::column_widths` is the source of truth.
@@ -175,7 +175,7 @@ pub fn column_width(findings: &FindingsState, column: ColumnId) -> f32 {
 /// ("only below the reference width" do columns give way). Stage 1: File
 /// name and Folder shrink in proportion to their excess over
 /// [`FLEX_MINIMUMS`]. Stage 2: every column but Queue shrinks in proportion
-/// to its excess over [`SECOND_STAGE_FLOOR`] of its stored width, except
+/// to its excess over `SECOND_STAGE_FLOOR` of its stored width, except
 /// that Group stops at `group_floor`: below it "G002 (3)" and "G004 (3)"
 /// both elide to "G00…" and group identity is lost, so the other columns
 /// absorb the difference instead. Past that the widths stay at their
@@ -1267,8 +1267,9 @@ impl Delegate<'_> {
                 // role (frames `13:648`, `29:2214`, `37:2466`, `44:3954`):
                 // it mirrors the owner's gate that Review unique text
                 // applies only when Unique > 0. Read from the numeric
-                // count, not the label, so the colour and `unique_label`'s
-                // "—" for None or zero cannot drift apart.
+                // count, not the label, so the colour cannot drift from
+                // `unique_label`, whose "—" (zero, or the reference row)
+                // and empty cell (a count not known) both paint muted.
                 let token = if view.unique.is_some_and(|n| n > 0) {
                     Token::Amber
                 } else {

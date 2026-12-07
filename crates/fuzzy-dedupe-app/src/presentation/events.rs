@@ -61,7 +61,16 @@ pub fn apply(state: &mut PresentationState, event: EngineEvent) -> Applied {
     }
     match event {
         EngineEvent::Scan { event, .. } => match event {
-            ScanEvent::Started => state.scan.stage = ScanStage::Running,
+            // A stop requested before the workers reported their start is
+            // still pending: `note_submitted` moved the stage to Stopping,
+            // and only the Partial or Completed answer ends it. Overwriting
+            // it here would show Running, and offer Stop again, for a scan
+            // that is already stopping.
+            ScanEvent::Started => {
+                if state.scan.stage != ScanStage::Stopping {
+                    state.scan.stage = ScanStage::Running;
+                }
+            }
             ScanEvent::Progress(progress) => {
                 state.scan.files_scanned = progress.files_read;
                 state.scan.progress = Some(progress);
@@ -282,4 +291,48 @@ pub fn sync_view(state: &mut PresentationState, view: Arc<ValidationView>) {
         })
         .collect();
     state.queue.view = Some(view);
+}
+
+#[cfg(test)]
+mod tests {
+    use fuzzy_dedupe_domain::ScanId;
+    use fuzzy_dedupe_engine::service::{EngineEvent, EngineRequest, Origin, ScanEvent};
+
+    use super::{Applied, apply, note_submitted};
+    use crate::presentation::state::{PresentationState, ScanStage};
+
+    fn started(scan: ScanId) -> EngineEvent {
+        EngineEvent::Scan {
+            scan,
+            event: ScanEvent::Started,
+        }
+    }
+
+    /// The race the guard closes: Stop admitted while the scan was still
+    /// queued, then the workers' Started arrives.
+    #[test]
+    fn a_late_started_keeps_a_pending_stop() {
+        let scan = ScanId::new(3);
+        let mut state = PresentationState::default();
+        state.scan.scan = Some(scan);
+        state.scan.stage = ScanStage::Running;
+        note_submitted(
+            &mut state,
+            Origin::Scan(scan),
+            &EngineRequest::CancelScan(scan),
+        );
+        assert_eq!(state.scan.stage, ScanStage::Stopping);
+
+        assert_eq!(apply(&mut state, started(scan)), Applied::Installed);
+        assert_eq!(state.scan.stage, ScanStage::Stopping);
+    }
+
+    #[test]
+    fn started_without_a_stop_shows_running() {
+        let scan = ScanId::new(4);
+        let mut state = PresentationState::default();
+        state.scan.scan = Some(scan);
+        assert_eq!(apply(&mut state, started(scan)), Applied::Installed);
+        assert_eq!(state.scan.stage, ScanStage::Running);
+    }
 }

@@ -16,7 +16,7 @@
 //! on later frames, never waited on; copy-path intents go to egui's
 //! clipboard output. Nothing here deletes, writes or spawns anything itself.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Context, Key, ViewportCommand};
 use fuzzy_dedupe_domain::{
@@ -24,7 +24,8 @@ use fuzzy_dedupe_domain::{
 };
 use fuzzy_dedupe_engine::compare::ComparisonRequest;
 use fuzzy_dedupe_engine::service::{
-    Engine, EngineRequest, ReviewCommand, ReviewStatus, SubmitError,
+    Engine, EngineRequest, ExecuteApprovedPlan, Origin, ReviewCommand, ReviewStatus, StartScan,
+    SubmitError,
 };
 use fuzzy_dedupe_platform::dirs::AppDirs;
 use fuzzy_dedupe_platform::open::{Location, OpenHandle, Opener};
@@ -32,8 +33,9 @@ use fuzzy_dedupe_platform::picker::{FolderPicker, PickHandle, PickOutcome, PickR
 
 use crate::presentation::events;
 use crate::presentation::state::{
-    ComparePair, DialogKind, DialogSubject, Invoker, MenuKind, PresentationState, RowId, Severity,
-    StatusMessage, ThemeOverride, UniqueTextSubject, WorkspaceState,
+    CleanupRefusal, ComparePair, DialogKind, DialogSubject, Invoker, MenuKind, PickedFolder,
+    PresentationState, RefusedRequest, RowId, Severity, StatusMessage, ThemeOverride,
+    UniqueTextSubject, WorkspaceState,
 };
 use crate::ui::widgets::dialog_host;
 
@@ -98,7 +100,62 @@ pub enum UiIntent {
     },
     /// An asynchronous engine job (C-02): scans, comparisons, cleanup.
     Submit(EngineRequest),
+    /// New scan's Start scan: submit `StartScan` and, only once the engine
+    /// admits it, clear the review decisions of the scan it replaces
+    /// (`ReviewCommand::ClearForNewScan`, FR-026). A refused start
+    /// discards nothing.
+    ///
+    /// One intent, not a `Review` clear queued before a `Submit`: only the
+    /// dispatcher sees the submit answer, so only it can make the clear
+    /// depend on admission. The pair of separate intents still works for
+    /// callers that want the unconditional clear.
+    StartNewScan(StartScan),
     Quit,
+}
+
+impl UiIntent {
+    /// The variant's name and nothing of its payload, for logs.
+    ///
+    /// NFR-009: logs never contain document text, and
+    /// [`UiIntent::CopyText`] holds copied document lines. Rejected: logging
+    /// the intent with `?intent`, whose derived `Debug` prints every
+    /// payload, including any text-bearing variant added later.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::OpenDialog { .. } => "OpenDialog",
+            Self::ToggleMenu { .. } => "ToggleMenu",
+            Self::CloseOverlay => "CloseOverlay",
+            Self::SwitchWorkspace(_) => "SwitchWorkspace",
+            Self::OpenCompare { .. } => "OpenCompare",
+            Self::SetTheme(_) => "SetTheme",
+            Self::ZoomIn => "ZoomIn",
+            Self::ZoomOut => "ZoomOut",
+            Self::ZoomReset => "ZoomReset",
+            Self::SetSavedRules(_) => "SetSavedRules",
+            Self::SetScanSetup(_) => "SetScanSetup",
+            Self::PickFolders(_) => "PickFolders",
+            Self::OpenLogFolder => "OpenLogFolder",
+            Self::OpenContainingFolder(_) => "OpenContainingFolder",
+            Self::OpenWebAddress(_) => "OpenWebAddress",
+            Self::CopyPath(_) => "CopyPath",
+            Self::CopyText(_) => "CopyText",
+            Self::Review { .. } => "Review",
+            Self::Submit(_) => "Submit",
+            Self::StartNewScan(_) => "StartNewScan",
+            Self::Quit => "Quit",
+        }
+    }
+
+    /// The engine request this intent submits, if it submits one.
+    #[must_use]
+    pub fn engine_request(&self) -> Option<EngineRequest> {
+        match self {
+            Self::Submit(request) => Some(request.clone()),
+            Self::StartNewScan(start) => Some(EngineRequest::StartScan(start.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// The UI's intents for one frame, drained by `app.rs` after the UI pass.
@@ -119,7 +176,10 @@ impl IntentQueue {
         if self.items.len() < Self::CAPACITY {
             self.items.push(intent);
         } else {
-            tracing::warn!(?intent, "intent queue full; dropping an intent");
+            tracing::warn!(
+                intent = intent.name(),
+                "intent queue full; dropping an intent"
+            );
         }
     }
 
@@ -194,7 +254,9 @@ impl Services {
         {
             self.pending_pick = None;
             match result {
-                Ok(PickOutcome::Chosen(folders)) => state.dialog.picked_folders = Some(folders),
+                Ok(PickOutcome::Chosen(folders)) => {
+                    state.dialog.picked_folders = Some(probe_picked(folders));
+                }
                 Ok(PickOutcome::Dismissed) => {}
                 Err(err) => state.status = Some(error(err.to_string())),
             }
@@ -214,6 +276,32 @@ impl Services {
         self.view_revision = Some(published.revision);
         events::sync_view(state, published.view);
     }
+}
+
+/// Whether `path` names a directory, by its metadata alone. Follows a link
+/// at the root itself, which the scan trusts; nothing below it is read.
+///
+/// The one existence probe for New scan's folders. Called only outside the
+/// UI pass: from New scan's `open`, which runs from intent dispatch, and
+/// from [`probe_picked`] when a pick arrives. Drawing code never calls it
+/// (spec §5.2): on a slow or dead network mount one metadata call can
+/// block for seconds.
+#[must_use]
+pub fn folder_exists(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// The picker's folders, each probed with [`folder_exists`] as it is
+/// delivered, so the popup that takes them makes no filesystem call.
+#[must_use]
+pub fn probe_picked(folders: Vec<PathBuf>) -> Vec<PickedFolder> {
+    folders
+        .into_iter()
+        .map(|path| PickedFolder {
+            exists: folder_exists(&path),
+            path,
+        })
+        .collect()
 }
 
 fn error(text: String) -> StatusMessage {
@@ -285,8 +373,13 @@ pub fn dispatch(
             subject,
             invoker,
         } => {
-            if let Err(refused) = dialog_host::open(state, kind, subject, invoker, followups) {
-                tracing::debug!(?kind, ?refused, "popup request refused");
+            match dialog_host::open(state, kind, subject, invoker, followups) {
+                // A refusal belongs to one opening of Review cleanup: this
+                // opening asks again (or, during a run, shows the run), so
+                // the last opening's refusal must not be shown over it.
+                Ok(()) if kind == DialogKind::Cleanup => state.operation.refused = None,
+                Ok(()) => {}
+                Err(refused) => tracing::debug!(?kind, ?refused, "popup request refused"),
             }
         }
         UiIntent::ToggleMenu { kind, invoker } => {
@@ -341,10 +434,12 @@ pub fn dispatch(
         UiIntent::Review { command, invoker } => {
             review(state, services, command, invoker, followups);
         }
-        UiIntent::Submit(request) => match services.engine.submit(request.clone()) {
-            Ok(origin) => events::note_submitted(state, origin, &request),
-            Err(err) => report_submit_error(state, err),
-        },
+        UiIntent::Submit(_) | UiIntent::StartNewScan(_) => {
+            if let Some(request) = intent.engine_request() {
+                let answer = services.engine.submit(request);
+                settle_submit(&intent, answer, state, services, followups);
+            }
+        }
         UiIntent::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
     }
 }
@@ -471,15 +566,74 @@ fn review(
     }
 }
 
+/// What the dispatcher does with the engine's answer to a submitting
+/// intent ([`UiIntent::engine_request`]); [`dispatch`] calls it with the
+/// answer of `Engine::submit`.
+///
+/// Public as the seam a test uses to stand in for a refusing engine: the
+/// facade has no injectable busy state, and its dispatcher drains the job
+/// channel too fast for a test to hold it full. Any other intent is
+/// ignored.
+pub fn settle_submit(
+    intent: &UiIntent,
+    answer: Result<Origin, SubmitError>,
+    state: &mut PresentationState,
+    services: &mut Services,
+    followups: &mut IntentQueue,
+) {
+    let Some(request) = intent.engine_request() else {
+        return;
+    };
+    // Review cleanup's two requests replace the last refusal with this
+    // answer's, so an admitted one clears it. Every other request leaves it:
+    // a refused Stop or comparison says nothing about the plan or its run.
+    let cleanup = match &request {
+        EngineRequest::BuildCleanupPlan(_) => Some(RefusedRequest::Plan),
+        EngineRequest::ExecuteApprovedPlan(ExecuteApprovedPlan { plan }) => {
+            Some(RefusedRequest::Execute(*plan))
+        }
+        _ => None,
+    };
+    if let Some(request) = cleanup {
+        state.operation.refused = answer.err().map(|error| CleanupRefusal { request, error });
+    }
+    match answer {
+        Ok(origin) => {
+            if matches!(intent, UiIntent::StartNewScan(_)) {
+                // Admitting `StartScan` leaves the review service alone,
+                // and the new scan's results are installed into it only by
+                // a later frame's `Engine::drain_events`, on this thread, so
+                // clearing right after admission is the same as clearing
+                // right before it: the clear can never reach the new scan.
+                review(
+                    state,
+                    services,
+                    ReviewCommand::ClearForNewScan,
+                    None,
+                    followups,
+                );
+            }
+            events::note_submitted(state, origin, &request);
+        }
+        Err(err) => report_submit_error(state, err),
+    }
+}
+
+/// The status-bar wording for a refused request, which Review cleanup also
+/// shows inside the popup for a refused plan or confirmation.
+#[must_use]
+pub const fn submit_error_text(err: SubmitError) -> &'static str {
+    match err {
+        SubmitError::Busy => "Busy; try again in a moment.",
+        SubmitError::NotImplemented(_) => "That action is not available yet.",
+        SubmitError::ScanMismatch { .. } => "The results changed; review again.",
+        SubmitError::Stopped => "The engine stopped; restart Fuzzy DeDupe.",
+    }
+}
+
 fn report_submit_error(state: &mut PresentationState, err: SubmitError) {
     tracing::warn!(?err, "engine request not admitted");
-    let text = match err {
-        SubmitError::Busy => "Busy; try again in a moment.".to_owned(),
-        SubmitError::NotImplemented(_) => "That action is not available yet.".to_owned(),
-        SubmitError::ScanMismatch { .. } => "The results changed; review again.".to_owned(),
-        SubmitError::Stopped => "The engine stopped; restart Fuzzy DeDupe.".to_owned(),
-    };
-    state.status = Some(error(text));
+    state.status = Some(error(submit_error_text(err).to_owned()));
 }
 
 /// The actions bound to global chords (spec §11.10, Global scope).
@@ -757,3 +911,56 @@ pub const SHORTCUT_TABLE: &[ShortcutRow] = &[
         "Default action, never destructive",
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use super::{IntentQueue, UiIntent};
+
+    /// A log sink shared between the subscriber and the assertion.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// NFR-009: a dropped `CopyText` is logged by name, never with the
+    /// copied document text it carries.
+    #[test]
+    fn a_dropped_copy_text_intent_logs_no_document_text() {
+        const CANARY: &str = "canary document line 5c1e9b";
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut queue = IntentQueue::default();
+            for _ in 0..IntentQueue::CAPACITY {
+                queue.push(UiIntent::ZoomIn);
+            }
+            queue.push(UiIntent::CopyText(CANARY.to_owned()));
+        });
+        let text = String::from_utf8(log.0.lock().expect("log lock").clone()).expect("UTF-8");
+        // Positive control: the overflow warning was written, so the
+        // absence below is not a blind search.
+        assert!(text.contains("intent queue full"), "{text}");
+        assert!(text.contains("CopyText"), "{text}");
+        assert!(!text.contains(CANARY), "document text logged: {text}");
+    }
+}

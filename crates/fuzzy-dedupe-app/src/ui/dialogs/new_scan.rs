@@ -19,22 +19,30 @@
 //! file never touches a source file.
 //!
 //! Start scan pushes, in order: the committed setup (`SetScanSetup`) and,
-//! when they changed, the saved rules (`SetSavedRules`); then the review
-//! service's `ClearForNewScan`; then `StartScan`. The popup itself closes
-//! as `submit` returns, before any of them is dispatched. The clear-then-
-//! start order is the plan's (T16) and relies on `commands::dispatch`
-//! running intents in queue order: the clear, a synchronous review command,
+//! when they changed, the saved rules (`SetSavedRules`); then
+//! `StartNewScan`. The popup itself closes as `submit` returns, before any
+//! of them is dispatched. `StartNewScan` submits `StartScan` and, only if
+//! the engine admits it, runs the review service's `ClearForNewScan`, which
 //! empties the queue and every Kept, per-file Protect and acknowledgment
-//! decision of the scan being replaced (FR-026) before the job that
-//! replaces it is admitted, while folder protection survives in the setup
-//! the start carries (C-05 I-9).
+//! decision of the scan being replaced (FR-026), while folder protection
+//! survives in the setup the start carries (C-05 I-9). A refused start
+//! (Busy, a stopped engine) clears nothing and the status bar says why; the
+//! old results stay with their decisions. The setup and rules are stored
+//! either way: they are the user's form input, not review decisions, and
+//! keeping them spares retyping the form to try again. Rejected: keeping
+//! the popup open on a refusal, which the popup cannot see (the answer
+//! arrives at dispatch, after it has closed).
 //!
 //! Folder problems (§11.6 "inline folder problems"): a missing folder is
-//! detected with one `std::fs::metadata` call per listed folder when the
-//! popup opens, never listing or opening anything inside it; `open` runs
-//! from intent dispatch, after the UI pass, so no filesystem call happens
-//! while drawing (spec §5.2). Folders the picker just returned are not
-//! checked: the portal chose them as existing directories. A nested folder
+//! detected with one metadata call per listed folder
+//! (`commands::folder_exists`), never listing or opening anything inside
+//! it. Drawing never calls the filesystem (spec §5.2): the listed folders
+//! are probed when the popup opens, by `open`, which runs from intent
+//! dispatch after the UI pass, and each folder the picker returns is probed
+//! as the pick is delivered (`commands::probe_picked`), so `show` only reads
+//! the result. A folder flagged at open and then removed and added back is
+//! therefore judged as it is now, not as it was. Removing a folder forgets
+//! its flag with it. A nested folder
 //! (one inside another listed folder, compared by path components with no
 //! link resolution, per the owner's "trust the root" decision) is scanned
 //! once, as part of the outer folder, and is a note, not an error; a
@@ -46,12 +54,12 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Id, Layout, RichText, Sense, Stroke, Ui, Vec2};
 use fuzzy_dedupe_domain::{ScanFolder, ScanSetup};
 use fuzzy_dedupe_engine::fixtures;
-use fuzzy_dedupe_engine::service::{EngineRequest, ReviewCommand, StartScan};
+use fuzzy_dedupe_engine::service::StartScan;
 use fuzzy_dedupe_platform::picker::PickRequest;
 
-use crate::presentation::commands::UiIntent;
+use crate::presentation::commands::{self, UiIntent};
 use crate::presentation::projections::thousands;
-use crate::presentation::state::DialogKind;
+use crate::presentation::state::{DialogKind, PickedFolder};
 use crate::ui::dialogs::matching_rules::{
     self, RulesDraft, action_row, check_box, primary_button, secondary_button,
 };
@@ -105,7 +113,9 @@ struct Form {
     /// The file-type editor's text while Edit… is open.
     file_types_text: String,
     editing_file_types: bool,
-    /// Listed folders whose metadata showed no directory at open.
+    /// Listed folders whose metadata showed no directory, at open or when
+    /// added. INVARIANT: holds only listed folders; `remove_folder` drops
+    /// a folder's entry with it, so a stale flag never outlives its row.
     missing: BTreeSet<PathBuf>,
     rules: RulesDraft,
     /// The Matching rules section is expanded (`36:2435`).
@@ -122,7 +132,7 @@ pub fn open(cx: &mut DialogCx<'_>) -> Draft {
     let missing = setup
         .folders
         .iter()
-        .filter(|folder| !folder_exists(&folder.path))
+        .filter(|folder| !commands::folder_exists(&folder.path))
         .map(|folder| folder.path.clone())
         .collect();
     let form = Form {
@@ -138,12 +148,6 @@ pub fn open(cx: &mut DialogCx<'_>) -> Draft {
     Draft {
         form: Box::new(form),
     }
-}
-
-/// Whether `path` names a directory, by its metadata alone. Follows a link
-/// at the root itself, which the scan trusts; nothing below it is read.
-fn folder_exists(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Draws the body; [`footer`] draws the actions. Never closes the popup
@@ -222,9 +226,9 @@ pub fn footer(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogRe
 }
 
 /// Start scan: refuses with an inline message while the draft cannot
-/// start, otherwise commits the setup and rules, clears the review
-/// decisions and starts the simulated scan, in the order the file header
-/// explains, and closes.
+/// start, otherwise commits the setup and rules and asks for the simulated
+/// scan, whose admission alone clears the review decisions (see the file
+/// header), and closes.
 pub fn submit(draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResponse {
     start(&mut draft.form, cx)
 }
@@ -250,19 +254,14 @@ fn start(draft: &mut Form, cx: &mut DialogCx<'_>) -> DialogResponse {
     if cx.preferences.saved_rules != Some(rules) {
         cx.intents.push(UiIntent::SetSavedRules(rules));
     }
-    cx.intents.push(UiIntent::Review {
-        command: ReviewCommand::ClearForNewScan,
-        invoker: None,
-    });
     // MS-1 scans are simulated (C-03): the engine replays the fixture
     // scenario the app runs on, the one `measure` selects at startup.
-    cx.intents
-        .push(UiIntent::Submit(EngineRequest::StartScan(StartScan {
-            setup,
-            rules,
-            scenario: crate::measure::startup_scenario(),
-            seed: fixtures::DEFAULT_SEED,
-        })));
+    cx.intents.push(UiIntent::StartNewScan(StartScan {
+        setup,
+        rules,
+        scenario: crate::measure::startup_scenario(),
+        seed: fixtures::DEFAULT_SEED,
+    }));
     DialogResponse::Close
 }
 
@@ -283,15 +282,37 @@ fn blocking_problem(draft: &Form) -> Option<&'static str> {
     }
 }
 
-/// Appends picked folders the list does not already hold, unprotected.
-fn add_folders(draft: &mut Form, picked: Vec<PathBuf>) {
-    for path in picked {
+/// Appends picked folders the list does not already hold, unprotected,
+/// each flagged by the existence probe its delivery ran
+/// (`commands::probe_picked`), the same probe `open` runs on the listed
+/// ones.
+///
+/// Rejected: trusting the picker, which returns existing folders, and
+/// clearing the flag unprobed. The portal answers for the folder as it was
+/// when chosen, and the probe keeps one rule for every listed folder,
+/// whichever way it arrived.
+fn add_folders(draft: &mut Form, picked: Vec<PickedFolder>) {
+    for PickedFolder { path, exists } in picked {
         if !draft.folders.iter().any(|folder| folder.path == path) {
+            if exists {
+                draft.missing.remove(&path);
+            } else {
+                draft.missing.insert(path.clone());
+            }
             draft.folders.push(ScanFolder {
                 path,
                 protect: false,
             });
         }
+    }
+}
+
+/// Removes folder `index` from the list, and its missing flag with it
+/// unless the same path is still listed at another index.
+fn remove_folder(draft: &mut Form, index: usize) {
+    let removed = draft.folders.remove(index);
+    if !draft.folders.iter().any(|f| f.path == removed.path) {
+        draft.missing.remove(&removed.path);
     }
 }
 
@@ -362,7 +383,7 @@ fn folder_table(ui: &mut Ui, draft: &mut Form, palette: &Palette) {
                 }
             }
             if let Some(index) = remove {
-                draft.folders.remove(index);
+                remove_folder(draft, index);
             }
         });
 }

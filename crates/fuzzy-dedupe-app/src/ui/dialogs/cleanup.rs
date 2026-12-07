@@ -14,9 +14,26 @@
 //!
 //! Everything shown is read from `OperationState` (C-06 events applied by
 //! `presentation/events.rs`) and the scan results; the only things this file
-//! sends are `BuildCleanupPlan` when it opens, `ExecuteApprovedPlan` when the
-//! user confirms, and `StopCleanup`. No control here, in any state, offers
-//! permanent deletion (FR-021, WH-007).
+//! sends are `BuildCleanupPlan` when it opens (and from Try again after the
+//! engine refused it), `ExecuteApprovedPlan` when the user confirms, and
+//! `StopCleanup`. No control here, in any state, offers permanent deletion
+//! (FR-021, WH-007).
+//!
+//! A refused plan request. The engine admits nothing then, so the phase
+//! stays where it was; the dispatcher records the refusal in
+//! `OperationState::refused`, and while it is set (outside a run) the
+//! popup says the plan was not built and why, never "Building…". Asking
+//! again is the user's Try again, offered only where it can succeed (Busy,
+//! a scan not yet installed). Rejected: asking again by itself on every
+//! frame while Busy, which would hammer a full queue at the frame rate and
+//! needs a back-off this popup has no clock for.
+//!
+//! A refused confirmation. The same record names the revision whose
+//! `ExecuteApprovedPlan` was refused; the plan stays in Review (or Stopped)
+//! and the popup says the run did not start and why, since the status bar
+//! sits behind this modal popup. The confirm button is offered again for
+//! that revision when asking again can succeed (see `View::confirm_button`),
+//! instead of staying disabled until the popup is reopened.
 //!
 //! Visibility across runs. A run that stops reports its items in
 //! `RunReport`, but the revised plan that `OperationState` then holds keeps
@@ -27,6 +44,9 @@
 //! Stopped, UI check 11).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke, Ui, Vec2};
@@ -34,10 +54,14 @@ use fuzzy_dedupe_domain::{
     FileId, Measurement, Member, PlanItem, PlanItemReason, PlanItemStatus, PlanRevision,
 };
 use fuzzy_dedupe_engine::cleanup_sim::{DialogStatus, RunReport};
-use fuzzy_dedupe_engine::service::{BuildCleanupPlan, EngineRequest, ExecuteApprovedPlan};
+use fuzzy_dedupe_engine::service::{
+    BuildCleanupPlan, EngineRequest, ExecuteApprovedPlan, SubmitError,
+};
 
-use crate::presentation::commands::UiIntent;
-use crate::presentation::state::{CleanupPhase, OperationState, QueueState, ScanState};
+use crate::presentation::commands::{self, UiIntent};
+use crate::presentation::state::{
+    CleanupPhase, CleanupRefusal, OperationState, QueueState, RefusedRequest, ScanState,
+};
 use crate::ui::dialogs::{DialogCx, DialogResponse};
 use crate::ui::theme::{self, CompactStyle, Palette, Token};
 use crate::ui::widgets::dialog_host;
@@ -54,13 +78,22 @@ pub struct Draft {
     /// disabled for it even before `ExecuteApprovedPlan` is dispatched and
     /// the phase turns to Running, so a second click in the same frame, or
     /// the frame before dispatch, cannot submit again (single flight). A
-    /// revised plan has a new revision and needs its own confirmation.
+    /// revised plan has a new revision and needs its own confirmation, and
+    /// a recorded refusal of this revision lifts the block (see
+    /// [`execute_refusal`]).
     submitted: Option<PlanRevision>,
     /// Every run report seen while open, oldest first (see the module docs).
     runs: Vec<Arc<RunReport>>,
     /// Show journal replaces the table with the per-item journal.
     journal: bool,
+    /// The merged table rows and what they were built for (see
+    /// [`rows_for_pass`]).
+    rows: Option<(RowsKey, Arc<[PlanItem]>)>,
 }
+
+/// The egui pass and the number of run reports a set of merged rows was
+/// built from.
+type RowsKey = (u64, usize);
 
 impl Default for Draft {
     fn default() -> Self {
@@ -69,6 +102,7 @@ impl Default for Draft {
             submitted: None,
             runs: Vec::new(),
             journal: false,
+            rows: None,
         }
     }
 }
@@ -95,6 +129,9 @@ pub fn open(cx: &mut DialogCx<'_>) -> Draft {
 /// `DialogDraft::title` in `ui/dialogs/mod.rs`.
 #[must_use]
 pub fn title(cx: &DialogCx<'_>) -> &'static str {
+    if refusal(cx.operation, cx.scan).is_some() {
+        return "Review cleanup";
+    }
     match cx.operation.phase {
         CleanupPhase::Idle | CleanupPhase::Building | CleanupPhase::Review => "Review cleanup",
         CleanupPhase::Running | CleanupPhase::Stopping => "Moving files to Trash",
@@ -119,6 +156,7 @@ const STOP_RULE: &str = "If a file or its kept copy changed since the scan, clea
                          it and asks you to confirm the rest.";
 const NO_PERMANENT_DELETE: &str =
     "No permanent-delete fallback. Space is not reclaimed until Trash is emptied.";
+const RUN_NOT_STARTED: &str = "The move to Trash did not start; nothing was moved.";
 const NEVER_DELETES: &str =
     "Fuzzy DeDupe never deletes permanently. This file will be left in place.";
 
@@ -132,8 +170,17 @@ pub fn show(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResp
     {
         draft.runs.push(Arc::clone(report));
     }
-    let view = View::new(ui, draft, cx);
+    let rows = rows_for_pass(ui, draft, cx.operation);
+    let view = View::new(ui, rows, cx);
     ui.spacing_mut().item_spacing.y = 12.0;
+    if let Some(err) = refusal(view.op, view.scan) {
+        view.refused(ui, err);
+        view.send(cx);
+        return DialogResponse::KeepOpen;
+    }
+    if let Some(err) = execute_refusal(view.op) {
+        view.not_started(ui, err);
+    }
     match view.op.phase {
         CleanupPhase::Idle | CleanupPhase::Building => view.preparing(ui),
         CleanupPhase::Review => view.review(ui),
@@ -148,7 +195,8 @@ pub fn show(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResp
 /// host pins below the body. Returns [`DialogResponse::Close`] when Cancel
 /// or Close closed the popup.
 pub fn footer(ui: &mut Ui, draft: &mut Draft, cx: &mut DialogCx<'_>) -> DialogResponse {
-    let view = View::new(ui, draft, cx);
+    let rows = rows_for_pass(ui, draft, cx.operation);
+    let view = View::new(ui, rows, cx);
     let response = view.footer(ui, draft);
     view.send(cx);
     response
@@ -162,7 +210,7 @@ struct View<'a> {
     queue: &'a QueueState,
     palette: &'static Palette,
     /// Every item seen while the popup is open, newest state per file.
-    rows: Vec<PlanItem>,
+    rows: Arc<[PlanItem]>,
     out: RefCell<Vec<UiIntent>>,
 }
 
@@ -177,19 +225,109 @@ struct View<'a> {
 fn merged_rows(op: &OperationState, runs: &[Arc<RunReport>]) -> Vec<PlanItem> {
     let reports = runs.iter().flat_map(|r| r.items.iter());
     let ended = matches!(op.phase, CleanupPhase::Stopped | CleanupPhase::Finished);
-    let newer: Vec<&PlanItem> = if ended {
-        op.items.iter().chain(reports).collect()
+    if ended {
+        newest_per_key(op.items.iter().chain(reports), |item| item.target)
     } else {
-        reports.chain(&op.items).collect()
-    };
-    let mut rows: Vec<PlanItem> = Vec::new();
-    for item in newer {
-        match rows.iter_mut().find(|row| row.target == item.target) {
-            Some(row) => *row = *item,
-            None => rows.push(*item),
+        newest_per_key(reports.chain(&op.items), |item| item.target)
+    }
+}
+
+/// `items`, oldest first, reduced to one entry per `key`: the last item
+/// seen for a key, in the position where that key first appeared.
+///
+/// Linear in the number of items: an index from key to row position
+/// replaces a search of the rows. Rejected: finding each item's row by a
+/// scan of the rows built so far, which is quadratic and, run on every
+/// frame for a queue of 10,000 files, made on the order of 100 million
+/// comparisons a frame. Generic over the key only so a test can count the
+/// key comparisons this makes.
+fn newest_per_key<'a, T, K>(items: impl IntoIterator<Item = &'a T>, key: impl Fn(&T) -> K) -> Vec<T>
+where
+    T: Copy + 'a,
+    K: Hash + Eq,
+{
+    let mut rows: Vec<T> = Vec::new();
+    let mut position: HashMap<K, usize> = HashMap::new();
+    for item in items {
+        match position.entry(key(item)) {
+            Entry::Occupied(at) => rows[*at.get()] = *item,
+            Entry::Vacant(slot) => {
+                slot.insert(rows.len());
+                rows.push(*item);
+            }
         }
     }
     rows
+}
+
+/// The merged rows for the current pass, built at most once per pass.
+///
+/// The body and the footer both read the rows, in the same pass and from
+/// the same `OperationState` (`DialogDraft::footer` runs after
+/// `DialogDraft::show`), so the footer reuses what the body built. The
+/// cache is keyed by the pass and by how many run reports the draft holds:
+/// the reports only grow, and the operation state cannot change inside a
+/// pass, so a hit is never stale. Any other pass, or a report recorded
+/// after the rows were built, rebuilds them. Rejected: keeping the rows
+/// across frames, which would need a change marker `OperationState` does
+/// not carry, so a missed change would show stale statuses.
+fn rows_for_pass(ui: &Ui, draft: &mut Draft, op: &OperationState) -> Arc<[PlanItem]> {
+    let key = (ui.ctx().cumulative_pass_nr(), draft.runs.len());
+    if let Some((built, rows)) = &draft.rows
+        && *built == key
+    {
+        return Arc::clone(rows);
+    }
+    let rows: Arc<[PlanItem]> = merged_rows(op, &draft.runs).into();
+    draft.rows = Some((key, Arc::clone(&rows)));
+    rows
+}
+
+/// Why the plan this popup asked for was not built, while that is what the
+/// popup must show.
+///
+/// A run in progress wins: reopening the popup during a run shows that run
+/// and asks for no plan (see [`open`]), so a refusal recorded earlier is not
+/// about it. With no scan loaded nothing was asked, and [`View::preparing`]
+/// says so instead.
+fn refusal(op: &OperationState, scan: &ScanState) -> Option<SubmitError> {
+    let running = matches!(op.phase, CleanupPhase::Running | CleanupPhase::Stopping);
+    match op.refused {
+        Some(CleanupRefusal {
+            request: RefusedRequest::Plan,
+            error,
+        }) if !running && scan.scan.is_some() => Some(error),
+        _ => None,
+    }
+}
+
+/// Why the engine refused to run the plan the popup now offers to confirm.
+///
+/// Only a refusal of the current revision, while it still awaits
+/// confirmation, counts: a revised plan is a new confirmation, and once a
+/// run is admitted the record is cleared by the dispatcher.
+///
+/// Invariant the confirm button relies on: while this is `Some`, no
+/// `ExecuteApprovedPlan` for the revision is in flight. A click's intent is
+/// dispatched later in the same frame (`app.rs` draws, then dispatches),
+/// and `commands::settle_submit` then either clears the record (admitted)
+/// or replaces it (refused again), so a record never outlives an answer.
+fn execute_refusal(op: &OperationState) -> Option<SubmitError> {
+    let awaiting = matches!(op.phase, CleanupPhase::Review | CleanupPhase::Stopped);
+    match op.refused {
+        Some(CleanupRefusal {
+            request: RefusedRequest::Execute(plan),
+            error,
+        }) if awaiting && !op.authorized && op.revision == Some(plan) => Some(error),
+        _ => None,
+    }
+}
+
+/// Whether asking again can succeed: a full queue drains, and a scan the
+/// review service does not hold yet is installed when its results arrive.
+/// A stopped engine or a stub module answers the same way every time.
+const fn retryable(err: SubmitError) -> bool {
+    matches!(err, SubmitError::Busy | SubmitError::ScanMismatch { .. })
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -198,8 +336,11 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 /// A logical size in binary units with one truncated decimal: "12.8 KiB".
 /// Truncation, so three targets that each read 12.8, 12.8 and 22.4 KiB also
-/// total "48.0 KiB" as the frame shows.
-fn size_label(bytes: u64) -> String {
+/// total "48.0 KiB" as the frame shows. Deliberately not the shared
+/// `projections::size_label`, which rounds to nearest and would break that
+/// sum. The unit is chosen before truncating, so below TiB the value stays
+/// under 1024.0 (1,048,575 bytes reads "1023.9 KiB").
+fn truncated_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -237,14 +378,13 @@ fn status_color(palette: &Palette, status: DialogStatus) -> Color32 {
 }
 
 impl<'a> View<'a> {
-    fn new(ui: &Ui, draft: &Draft, cx: &DialogCx<'a>) -> Self {
-        let op: &OperationState = cx.operation;
+    fn new(ui: &Ui, rows: Arc<[PlanItem]>, cx: &DialogCx<'a>) -> Self {
         Self {
-            op,
+            op: cx.operation,
             scan: cx.scan,
             queue: cx.queue,
             palette: theme::palette(dialog_host::mode_of(ui.ctx())),
-            rows: merged_rows(op, &draft.runs),
+            rows,
             out: RefCell::new(Vec::new()),
         }
     }
@@ -339,12 +479,32 @@ impl View<'_> {
         self.rows.iter().filter(|r| r.status == status).count()
     }
 
+    /// Idle or Building with no refusal recorded. Idle with a scan loaded
+    /// means the plan request [`open`] pushed is still waiting for dispatch
+    /// later in the same frame, so "Building" is true of both.
     fn preparing(&self, ui: &mut Ui) {
         if self.scan.scan.is_none() {
             self.summary(ui, "No scan results are loaded, so nothing is queued.");
         } else {
             self.summary(ui, "Building the cleanup plan…");
         }
+    }
+
+    /// The engine refused the plan request: nothing is being built, and the
+    /// footer offers Try again when asking again can succeed.
+    fn refused(&self, ui: &mut Ui, err: SubmitError) {
+        self.summary(ui, "The cleanup plan was not built.");
+        self.supporting(ui, commands::submit_error_text(err));
+    }
+
+    /// The engine refused the confirmed run: shown above the plan, which
+    /// stays offered for confirmation.
+    fn not_started(&self, ui: &mut Ui, err: SubmitError) {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.summary(ui, RUN_NOT_STARTED);
+            self.supporting(ui, commands::submit_error_text(err));
+        });
     }
 
     fn review(&self, ui: &mut Ui) {
@@ -393,7 +553,7 @@ impl View<'_> {
                 ui,
                 format!(
                     "Destination: system Trash · {} logical size",
-                    size_label(bytes)
+                    truncated_size(bytes)
                 ),
             );
             self.supporting(ui, NO_PERMANENT_DELETE);
@@ -450,13 +610,7 @@ impl View<'_> {
             ui,
             format!("{moved} of {} moved", plural(live.len(), "file", "files")),
         );
-        let fraction = if live.is_empty() {
-            0.0
-        } else {
-            f32::from(u16::try_from(moved).unwrap_or(u16::MAX))
-                / f32::from(u16::try_from(live.len()).unwrap_or(u16::MAX))
-        };
-        self.progress(ui, fraction);
+        self.progress(ui, progress_fraction(moved, live.len()));
         self.table(ui);
         self.supporting(
             ui,
@@ -543,7 +697,7 @@ impl View<'_> {
     /// it before reporting), so only the journal still shows it.
     fn outcome_notices(&self, ui: &mut Ui, runs: &[Arc<RunReport>]) {
         let mut lines = Vec::new();
-        for row in &self.rows {
+        for row in self.rows.iter() {
             let reason = row.reason.map_or("", reason_text);
             match row.status {
                 PlanItemStatus::Failed => lines.push(format!(
@@ -820,7 +974,7 @@ impl View<'_> {
             ui,
             at(4),
             [self.text(
-                size_label(item.size_bytes),
+                truncated_size(item.size_bytes),
                 CompactStyle::Table,
                 Token::Muted,
             )],
@@ -917,6 +1071,30 @@ impl View<'_> {
             CleanupPhase::Finished => moved_so_far("moved to Trash."),
         };
         let mut response = DialogResponse::KeepOpen;
+        if let Some(err) = refusal(op, self.scan) {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                self.supporting(ui, "Nothing has been removed.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if retryable(err)
+                        && let Some(scan) = self.scan.scan
+                        && ui.add(self.secondary_button("Try again", false)).clicked()
+                    {
+                        self.cx_push(UiIntent::Submit(EngineRequest::BuildCleanupPlan(
+                            BuildCleanupPlan { scan },
+                        )));
+                    }
+                    let cancel = ui.add(self.secondary_button("Cancel", true));
+                    if std::mem::take(&mut draft.focus_cancel) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        response = DialogResponse::Close;
+                    }
+                });
+            });
+            return response;
+        }
         // Both layouts centre on the cross axis and span the whole 30-unit
         // footer slot, so the note and the buttons share one centre line.
         // egui aligns a button's label by its Ui's layout, not the button's
@@ -1002,8 +1180,15 @@ impl View<'_> {
     }
 
     /// "Move N files to Trash": enabled only for an unconfirmed plan with
-    /// something to move that this popup has not already submitted. While a
-    /// run is in progress it reads "Moving…" and stays disabled.
+    /// something to move that this popup has not already submitted, or whose
+    /// submission the engine refused for a reason that can pass (Busy). While
+    /// a run is in progress it reads "Moving…" and stays disabled.
+    ///
+    /// Re-enabling after a refusal keeps single flight: [`execute_refusal`]
+    /// is `Some` only when no request for the revision is in flight, and the
+    /// engine itself starts a revision at most once, answering a repeat with
+    /// `ExecutionRefused`. A refusal that cannot pass (a stopped engine)
+    /// keeps the button disabled whatever this popup submitted.
     fn confirm_button(&self, ui: &mut Ui, draft: &mut Draft) {
         let op = self.op;
         let count = op.confirmed_count();
@@ -1017,7 +1202,7 @@ impl View<'_> {
             && !op.authorized
             && count > 0
             && op.revision.is_some()
-            && draft.submitted != op.revision;
+            && execute_refusal(op).map_or(draft.submitted != op.revision, retryable);
         let button = egui::Button::new(self.text(label, CompactStyle::ControlLabel, Token::White))
             .fill(self.palette.color(Token::Red))
             .min_size(Vec2::new(0.0, 30.0));
@@ -1091,6 +1276,26 @@ fn pending_row_id() -> egui::Id {
 )]
 fn rows_in(height: f32) -> usize {
     (height / ROW_HEIGHT).floor().max(1.0) as usize
+}
+
+/// The share of `total` that `done` is, for the progress bar: 0 for an
+/// empty run, never above 1.
+///
+/// Correct for any count. Rejected: converting each count through `u16`
+/// to reach a lossless `f32::from`, which saturated both sides above 65,535
+/// items, so 70,000 of 100,000 read as a full bar. The precision `as`
+/// gives up is harmless here: above 2^24 a count rounds to the nearest
+/// representable `f32`, a relative error near 6e-8, far below one pixel of
+/// any bar.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a ratio for display; the rounding above 2^24 is far below a pixel"
+)]
+fn progress_fraction(done: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    (done as f32 / total as f32).min(1.0)
 }
 
 /// The height of `rows` table rows.
@@ -1207,5 +1412,247 @@ fn cell<const N: usize>(ui: &mut Ui, rect: Rect, lines: [RichText; N]) {
     ui.add_space(((rect.height() - height) / 2.0).max(0.0));
     for galley in galleys {
         ui.add(egui::Label::new(galley));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    use fuzzy_dedupe_domain::{FileId, PlanItem, PlanItemStatus, PlanRevision};
+    use fuzzy_dedupe_engine::cleanup_sim::RunReport;
+
+    use super::{
+        Draft, merged_rows, newest_per_key, progress_fraction, rows_for_pass, truncated_size,
+    };
+    use crate::presentation::state::{CleanupPhase, OperationState};
+
+    #[test]
+    fn truncated_size_truncates_and_never_reads_1024_of_a_unit_below_tib() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = KIB * 1024;
+        const GIB: u64 = MIB * 1024;
+        const TIB: u64 = GIB * 1024;
+        let cases = [
+            (1023, "1023 B"),
+            (KIB, "1.0 KiB"),
+            (13_107, "12.7 KiB"),
+            (13_108, "12.8 KiB"),
+            // The rounding formatter reads these as 1.0 of the next unit.
+            (MIB - 1, "1023.9 KiB"),
+            (GIB - 1, "1023.9 MiB"),
+            (TIB - 1, "1023.9 GiB"),
+            (TIB, "1.0 TiB"),
+        ];
+        for (bytes, label) in cases {
+            assert_eq!(truncated_size(bytes), label, "{bytes} bytes");
+        }
+    }
+
+    fn item(target: u64, status: PlanItemStatus) -> PlanItem {
+        PlanItem {
+            target: FileId::new(target),
+            counterpart: FileId::new(1_000 + target),
+            size_bytes: target,
+            status,
+            reason: None,
+        }
+    }
+
+    fn report(plan: u64, items: Vec<PlanItem>) -> Arc<RunReport> {
+        Arc::new(RunReport {
+            plan: PlanRevision::new(plan),
+            items,
+            journal: Vec::new(),
+        })
+    }
+
+    /// The merge as it was before it was indexed: each item replaces the
+    /// first row with its target, found by scanning the rows. The oracle
+    /// the indexed merge must agree with.
+    fn scanned_rows(op: &OperationState, runs: &[Arc<RunReport>]) -> Vec<PlanItem> {
+        let reports = runs.iter().flat_map(|r| r.items.iter());
+        let ended = matches!(op.phase, CleanupPhase::Stopped | CleanupPhase::Finished);
+        let newer: Vec<&PlanItem> = if ended {
+            op.items.iter().chain(reports).collect()
+        } else {
+            reports.chain(&op.items).collect()
+        };
+        let mut rows: Vec<PlanItem> = Vec::new();
+        for item in newer {
+            match rows.iter_mut().find(|row| row.target == item.target) {
+                Some(row) => *row = *item,
+                None => rows.push(*item),
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn merged_rows_match_the_scanning_merge_in_every_phase() {
+        use PlanItemStatus::{Failed, Planned, Stopped, Succeeded};
+        // Two runs and a live list that overlap on some targets and not
+        // others, with one target (3) in all three and one (9) only live,
+        // so both "first appearance" and "newest wins" are exercised.
+        let runs = [
+            report(
+                1,
+                vec![item(1, Succeeded), item(2, Failed), item(3, Stopped)],
+            ),
+            report(
+                2,
+                vec![item(3, Succeeded), item(4, Failed), item(1, Planned)],
+            ),
+        ];
+        let live = vec![
+            item(9, Planned),
+            item(3, Planned),
+            item(5, Planned),
+            item(4, Planned),
+        ];
+        for phase in [
+            CleanupPhase::Idle,
+            CleanupPhase::Building,
+            CleanupPhase::Review,
+            CleanupPhase::Running,
+            CleanupPhase::Stopping,
+            CleanupPhase::Stopped,
+            CleanupPhase::Finished,
+        ] {
+            let op = OperationState {
+                items: live.clone(),
+                phase,
+                ..OperationState::default()
+            };
+            for runs in [&runs[..0], &runs[..1], &runs[..]] {
+                assert_eq!(
+                    merged_rows(&op, runs),
+                    scanned_rows(&op, runs),
+                    "{phase:?} with {} reports",
+                    runs.len()
+                );
+            }
+        }
+        // The two phase orders really differ: a run's report wins once it
+        // has ended, the live item while it has not.
+        let at = |phase| {
+            let op = OperationState {
+                items: live.clone(),
+                phase,
+                ..OperationState::default()
+            };
+            merged_rows(&op, &runs)
+                .into_iter()
+                .find(|row| row.target == FileId::new(3))
+                .map(|row| row.status)
+        };
+        assert_eq!(at(CleanupPhase::Running), Some(Planned));
+        assert_eq!(at(CleanupPhase::Finished), Some(Succeeded));
+    }
+
+    /// A key that counts how often it is compared for equality.
+    struct Counted<'a> {
+        id: FileId,
+        comparisons: &'a Cell<usize>,
+    }
+
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.comparisons.set(self.comparisons.get() + 1);
+            self.id == other.id
+        }
+    }
+
+    impl Eq for Counted<'_> {}
+
+    impl Hash for Counted<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[test]
+    fn newest_per_key_does_linear_work() {
+        // 10,000 distinct targets, then every one again: a scan of the rows
+        // makes n² = 100 million comparisons here (measured); an index
+        // makes about one per repeated item, plus rare hash-tag collisions.
+        const N: u64 = 10_000;
+        let first: Vec<PlanItem> = (0..N).map(|t| item(t, PlanItemStatus::Planned)).collect();
+        let second: Vec<PlanItem> = (0..N).map(|t| item(t, PlanItemStatus::Succeeded)).collect();
+        let comparisons = Cell::new(0);
+        let rows = newest_per_key(first.iter().chain(&second), |item| Counted {
+            id: item.target,
+            comparisons: &comparisons,
+        });
+        assert_eq!(
+            rows, second,
+            "one row per target, newest state, first order"
+        );
+        let items = usize::try_from(2 * N).unwrap_or(usize::MAX);
+        assert!(
+            comparisons.get() <= 2 * items,
+            "{} key comparisons for {items} items",
+            comparisons.get()
+        );
+    }
+
+    #[test]
+    fn progress_fraction_is_right_past_the_u16_range() {
+        let reads = |done, total, expected: f32| {
+            let fraction = progress_fraction(done, total);
+            assert!(
+                (fraction - expected).abs() < 1e-6,
+                "{done} of {total} reads {fraction}, not {expected}"
+            );
+        };
+        reads(0, 0, 0.0);
+        reads(1, 4, 0.25);
+        reads(65_535, 65_535, 1.0);
+        // Both sides past u16::MAX: the saturating conversion read 1 here.
+        reads(70_000, 100_000, 0.7);
+        reads(65_536, 131_072, 0.5);
+        reads(usize::MAX / 2, usize::MAX, 0.5);
+        reads(usize::MAX, usize::MAX, 1.0);
+        assert!(progress_fraction(65_535, 65_536) < 1.0, "one short of full");
+    }
+
+    #[test]
+    fn rows_are_built_once_per_pass_and_rebuilt_for_a_new_report() {
+        let ctx = egui::Context::default();
+        let mut draft = Draft::default();
+        let mut op = OperationState {
+            items: vec![item(1, PlanItemStatus::Planned)],
+            phase: CleanupPhase::Running,
+            ..OperationState::default()
+        };
+        // egui insists that a pass's texture changes are taken; nothing
+        // here paints, so they are dropped.
+        let pass = |run: &mut dyn FnMut(&mut egui::Ui)| {
+            ctx.run_ui(egui::RawInput::default(), |ui| run(ui))
+                .textures_delta
+                .clear();
+        };
+        pass(&mut |ui| {
+            let body = rows_for_pass(ui, &mut draft, &op);
+            let footer = rows_for_pass(ui, &mut draft, &op);
+            assert!(
+                Arc::ptr_eq(&body, &footer),
+                "the footer reuses the body's rows"
+            );
+            // A report recorded later in the same pass is not hidden.
+            draft
+                .runs
+                .push(report(1, vec![item(2, PlanItemStatus::Failed)]));
+            let after = rows_for_pass(ui, &mut draft, &op);
+            assert_eq!(after.len(), 2, "the new report's row is shown");
+        });
+        // A new pass never reuses the last pass's rows.
+        op.items[0].status = PlanItemStatus::Succeeded;
+        pass(&mut |ui| {
+            let rows = rows_for_pass(ui, &mut draft, &op);
+            assert_eq!(rows[1].status, PlanItemStatus::Succeeded);
+        });
     }
 }

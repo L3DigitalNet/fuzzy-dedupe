@@ -444,7 +444,7 @@ mod review_popups {
             .iter()
             .find_map(|g| g.member(subject.target))
             .expect("target");
-        assert_eq!(member.link().expect("member").unique_lines, count);
+        assert_eq!(member.link().expect("member").unique_lines, Some(count));
 
         let headline = if count == 1 {
             "1 line exists only in this file.".to_owned()

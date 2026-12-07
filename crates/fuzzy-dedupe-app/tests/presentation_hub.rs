@@ -220,11 +220,9 @@ mod presentation_hub {
                         let view = projections::member_view(group, &self.state.queue, m);
                         let (counterpart, measurement, unique) = match self.roles[&m.file] {
                             MemberRole::Reference => (None, None, None),
-                            MemberRole::Member(link) => (
-                                Some(link.counterpart),
-                                link.measurement,
-                                Some(link.unique_lines),
-                            ),
+                            MemberRole::Member(link) => {
+                                (Some(link.counterpart), link.measurement, link.unique_lines)
+                            }
                         };
                         assert_eq!(
                             view.counterpart, counterpart,
@@ -589,6 +587,90 @@ mod presentation_hub {
             );
         }
 
+        /// An unqueued member `x` measured against its group's reference,
+        /// and a second non-reference member `y` with no direct edge to `x`:
+        /// the scan never measured the pair, so a Compare choice of `y` has
+        /// a Unique count only if an Original-mode comparison supplies one.
+        fn edge_less_case(h: &History) -> Option<(FileId, FileId)> {
+            let queue = &h.state.queue;
+            h.results.groups.iter().find_map(|g| {
+                let reference = g.reference()?.file;
+                g.members.iter().find_map(|x| {
+                    if queue.is_queued(x.file) || h.counterpart(x.file) != Some(reference) {
+                        return None;
+                    }
+                    g.members
+                        .iter()
+                        .find(|y| {
+                            y.file != reference
+                                && y.file != x.file
+                                && !queue.is_queued(y.file)
+                                && g.edge_between(x.file, y.file).is_none()
+                        })
+                        .map(|y| (x.file, y.file))
+                })
+            })
+        }
+
+        /// The Findings Unique value `file`'s row shows.
+        fn shown_unique(h: &History, file: FileId) -> Option<u64> {
+            let group = h.group_of(file);
+            let member = group.member(file).expect("member");
+            projections::member_view(group, &h.state.queue, member).unique
+        }
+
+        /// Review findings 1 and 15: a row whose Unique count against its
+        /// Compare-chosen counterpart is unknown, because only Normalized
+        /// evidence reviewed the pair or the Original count went stale,
+        /// shows no Unique value. The defect showed an invented 0 on a row
+        /// that said Review first.
+        #[test]
+        fn presentation_hub_an_unknown_unique_count_shows_no_value() {
+            let (mut h, x, y) = SCENARIOS
+                .into_iter()
+                .find_map(|kind| {
+                    let h = History::new(kind);
+                    let (x, y) = edge_less_case(&h)?;
+                    Some((h, x, y))
+                })
+                .expect("a scenario with an edge-less member pair");
+            h.at = "normalized re-aim".to_owned();
+            let normalized = ReviewedPair {
+                mode: CompareMode::Normalized,
+                ..h.evidence(x, y, 0)
+            };
+            h.run(
+                ReviewCommand::AcknowledgeUniqueText {
+                    file: x,
+                    counterpart: y,
+                    reviewed: Some(RequestId::new(1)),
+                },
+                Some(normalized),
+            );
+            assert_eq!(
+                h.counterpart(x),
+                Some(y),
+                "the Normalized review re-aimed x"
+            );
+            assert_eq!(shown_unique(&h, x), None, "never measured in Original mode");
+
+            h.at = "original count".to_owned();
+            h.re_aim(x, y, 3);
+            assert_eq!(shown_unique(&h, x), Some(3));
+
+            h.at = "stale count".to_owned();
+            let snapshot = h.view().snapshots[&y];
+            h.run(
+                ReviewCommand::UpdateEvidence(fuzzy_dedupe_domain::EvidenceUpdate::FileSnapshot {
+                    file: y,
+                    snapshot: fuzzy_dedupe_domain::SnapshotId::new(snapshot.get() + 1),
+                }),
+                None,
+            );
+            assert_eq!(h.counterpart(x), Some(y));
+            assert_eq!(shown_unique(&h, x), None, "the Original count went stale");
+        }
+
         #[test]
         fn presentation_hub_make_this_the_reference_moves_the_anchor_and_relabels() {
             let mut h = History::new(ScenarioKind::Mixed);
@@ -776,7 +858,7 @@ mod presentation_hub {
                 "the popup states the count: {summary}"
             );
             assert!(
-                summary.ends_with(&queue_identical::binary_size(expected.bytes)),
+                summary.ends_with(&projections::size_label(expected.bytes)),
                 "the popup states the size: {summary}"
             );
             let button = format!("Queue {}", files(expected.files));

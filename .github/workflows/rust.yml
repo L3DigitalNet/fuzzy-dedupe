@@ -37,9 +37,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every job sets timeout-minutes at roughly three times its expected cold run,
+# so a hung test or download frees the runner instead of holding it for
+# GitHub's 6-hour default. `test` is the longest: a cold workspace build
+# (about 9 minutes), the suite, and the release-mode enumeration. Raise a
+# limit when a job's normal duration grows, not when one run hangs.
 jobs:
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Installs the channel and components that rust-toolchain.toml pins, as
@@ -52,6 +58,7 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install the pinned toolchain
@@ -61,6 +68,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install the pinned toolchain
@@ -96,6 +104,7 @@ jobs:
 
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install the pinned toolchain
@@ -118,6 +127,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install the pinned toolchain
@@ -139,6 +149,7 @@ jobs:
 
   portability:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install the pinned toolchain
@@ -156,8 +167,14 @@ jobs:
 
   boundaries:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Unit cases for the checker's rule 5a scanner, on source text alone:
+      # the real workspace is clean, so the next step alone cannot show that
+      # a 5a branch still fires.
+      - name: Test the boundary checker
+        run: python3 .github/scripts/test_check_boundaries.py
       # Reads .github/boundaries.toml by default (plan D-011, Appendix A C-7);
       # this is the same invocation as the local proof.
       - name: Check crate boundaries
@@ -174,6 +191,7 @@ jobs:
   # tests/snapshots.rs.
   ui-test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       # Vulkan only, so wgpu cannot fall back to a GL adapter whose
       # rendering the baselines were not made with.

@@ -45,7 +45,27 @@ exceptions = [
     { crate = "fuzzy-dedupe-app", allow = ["GPL-3.0-only"] },
 ]
 
-# [advisories] and [bans] keep the cargo-deny 0.22 defaults. In particular,
+[advisories]
+# Stricter than the 0.22 defaults, which only warn on a yanked crate and
+# fail unmaintained and unsound advisories only for direct dependencies of
+# workspace crates (scope "workspace"). A transitive crate is compiled into
+# the binary just the same, so both scopes are "all". An advisory that must
+# be tolerated goes in `ignore` by ID with a reason, never by lowering a
+# scope here, which would silence every future advisory of that kind.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# Each entry needs its advisory ID and a reason; the owner reviews them when
+# eframe/winit move. All four are "unmaintained" notices on crates reached
+# only through eframe, with no safe upgrade inside the pinned egui 0.37.
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25: transitive via winit -> sctk-adwaita -> ab_glyph (Linux window decorations); no maintained replacement in winit 0.30" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5: transitive via accesskit_unix/atspi; folded into zbus 6, which accesskit does not use yet" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4: transitive via accesskit_unix/atspi; folded into zbus 6, which accesskit does not use yet" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5: transitive via accesskit_unix/atspi; folded into zbus 6, which accesskit does not use yet" },
+]
+
+# [bans] keeps the cargo-deny 0.22 defaults. In particular,
 # `[bans] wildcards` is left unset, which in 0.22.0's code means `allow`
 # (its documentation says `warn`). The internal edges are versionless `path`
 # dependencies, which cargo-deny counts as wildcards, and

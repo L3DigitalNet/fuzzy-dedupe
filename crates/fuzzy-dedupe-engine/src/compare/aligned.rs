@@ -230,9 +230,11 @@ impl AlignedComparison {
     }
 
     /// [`AlignedComparison::compute`] that polls `superseded` between
-    /// phases and gives up as soon as it returns true. The diff itself is
-    /// one uninterruptible call, so a superseded request can still run for
-    /// the length of one diff; its result is then discarded.
+    /// phases, and before each Changed row's inline diff, and gives up as
+    /// soon as it returns true. The line diff itself is one uninterruptible
+    /// call, so a superseded request can still run for the length of one
+    /// line diff plus one inline diff, which [`INLINE_CHAR_LIMIT`] bounds;
+    /// its result is then discarded.
     ///
     /// # Errors
     ///
@@ -274,7 +276,7 @@ impl AlignedComparison {
         // length times the number of edits (here about 100,000 x 20,000).
         let ops = similar::capture_diff_slices(Algorithm::Patience, &a_lines, &b_lines);
         check()?;
-        let rows = rows(&ops, &a_lines, &b_lines);
+        let rows = rows(&ops, &a_lines, &b_lines, &check)?;
         let hunks = hunks(&rows);
         Ok(Self {
             mode,
@@ -388,7 +390,17 @@ fn unique(x: &[&str], y: &[&str], mode: CompareMode) -> UniqueLines {
     }
 }
 
-fn rows(ops: &[DiffOp], a: &[&str], b: &[&str]) -> Vec<Row> {
+/// The aligned rows of `ops`. `check` runs before every Changed row's
+/// inline diff: those diffs are the only unbounded-count work left after the
+/// line diff (a file with tens of thousands of changed pairs runs as many),
+/// so polling here is what lets a superseded request stop inside this phase
+/// instead of after it.
+fn rows<E>(
+    ops: &[DiffOp],
+    a: &[&str],
+    b: &[&str],
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<Vec<Row>, E> {
     let mut rows = Vec::with_capacity(a.len().max(b.len()));
     for op in ops {
         let (_, old, new) = op.as_tag_tuple();
@@ -409,6 +421,7 @@ fn rows(ops: &[DiffOp], a: &[&str], b: &[&str]) -> Vec<Row> {
             Some(paired) => {
                 for k in 0..paired {
                     let (i, j) = (old.start + k, new.start + k);
+                    check()?;
                     rows.push(Row {
                         a: Some(i),
                         b: Some(j),
@@ -428,11 +441,42 @@ fn rows(ops: &[DiffOp], a: &[&str], b: &[&str]) -> Vec<Row> {
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
-/// Character-level differences of one Changed pair.
+/// The most characters, both sides together, a Changed pair may have for
+/// its character-level diff; a longer pair is marked changed as a whole.
+///
+/// Cost model: Myers takes time proportional to (N + M) x D, where N + M is
+/// this sum and D the number of character edits, which is at most N + M. So
+/// the worst pair costs about 4,096² ≈ 17 million steps, a few milliseconds,
+/// plus about 12 bytes a character for the `char` and offset vectors. Lines
+/// of real prose and code sit far below the limit, so their spans are
+/// unchanged; the limit bites on minified or generated text, where two
+/// differing 1 MB lines would otherwise cost around 10¹² steps on the
+/// worker. Rejected: a deadline (`similar`'s `*_deadline` variants), which
+/// makes the spans depend on machine load, so one comparison could draw
+/// differently on two runs. Rejected: a limit on bytes, which would cut
+/// non-ASCII lines to a third of the characters for the same cost.
+pub const INLINE_CHAR_LIMIT: usize = 4_096;
+
+/// Character-level differences of one Changed pair, or the whole of each
+/// non-empty side when the pair exceeds [`INLINE_CHAR_LIMIT`]. Only the
+/// spans depend on the limit: the row and its kind are decided by the line
+/// diff, and the unique-line measure never looks at the rows.
 fn inline(a: &str, b: &str) -> InlineSpans {
+    if a.chars().count() + b.chars().count() > INLINE_CHAR_LIMIT {
+        // An empty side has no span, as in the character diff.
+        let whole = |s: &str| {
+            std::iter::once(0..s.len())
+                .filter(|r| !r.is_empty())
+                .collect()
+        };
+        return InlineSpans {
+            a: whole(a),
+            b: whole(b),
+        };
+    }
     let (a_chars, a_at) = chars(a);
     let (b_chars, b_at) = chars(b);
     let mut spans = InlineSpans::default();
@@ -490,5 +534,135 @@ fn copy(pane: &Pane, unique: &UniqueLines) -> CopyText {
     CopyText {
         text,
         normalized: unique.normalized,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    use fuzzy_dedupe_domain::{CompareMode, FileId, IgnoreOptions};
+
+    use super::{AlignedComparison, INLINE_CHAR_LIMIT, InlineSpans, RowKind, Superseded};
+
+    const NO_IGNORE: IgnoreOptions = IgnoreOptions {
+        whitespace: false,
+        line_endings: false,
+        letter_case: false,
+        punctuation: false,
+    };
+
+    fn side(text: &str) -> (FileId, Arc<str>) {
+        (FileId::new(1), Arc::from(text))
+    }
+
+    fn compute(a: &str, b: &str) -> AlignedComparison {
+        AlignedComparison::compute(side(a), side(b), CompareMode::Original, NO_IGNORE)
+    }
+
+    /// Row kinds as letters, for comparing structure without the spans.
+    fn shape(model: &AlignedComparison) -> String {
+        model
+            .rows
+            .iter()
+            .map(|row| match row.kind {
+                RowKind::Equal => '=',
+                RowKind::OnlyA => '<',
+                RowKind::OnlyB => '>',
+                RowKind::Changed(_) => '~',
+            })
+            .collect()
+    }
+
+    /// A one-span list; `vec![a..b]` reads like a range of vectors.
+    fn one(range: Range<usize>) -> Vec<Range<usize>> {
+        std::iter::once(range).collect()
+    }
+
+    fn changed_spans(model: &AlignedComparison) -> Vec<InlineSpans> {
+        model
+            .rows
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RowKind::Changed(spans) => Some((**spans).clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The long lines share all but their last character, so an unbounded
+    /// Myers diff would answer one one-character span per side, cheaply.
+    /// Whole-line spans therefore prove the limit decided, without timing
+    /// anything; the row structure, counts and copy text must match a short
+    /// pair of the same shape.
+    #[test]
+    fn compare_a_pair_over_the_inline_limit_is_changed_as_a_whole() {
+        let long = "x".repeat(1_000_000);
+        let (la, lb) = (format!("{long}A"), format!("{long}B"));
+        let model = compute(&format!("same\n{la}\nend\n"), &format!("same\n{lb}\nend\n"));
+        let short = compute("same\nxA\nend\n", "same\nxB\nend\n");
+
+        assert_eq!(shape(&model), "=~=");
+        assert_eq!(shape(&model), shape(&short));
+        assert_eq!(model.hunks, short.hunks);
+        assert_eq!(
+            (model.only_in_a.lines.clone(), model.only_in_b.lines.clone()),
+            (vec![1], vec![1])
+        );
+        assert_eq!(model.copy_only_in_a().text, format!("{la}\n"));
+        assert_eq!(model.copy_only_in_b().text, format!("{lb}\n"));
+        assert_eq!(
+            changed_spans(&model),
+            [InlineSpans {
+                a: one(0..la.len()),
+                b: one(0..lb.len()),
+            }]
+        );
+        // Below the limit the character diff still runs.
+        assert_eq!(
+            changed_spans(&short),
+            [InlineSpans {
+                a: one(1..2),
+                b: one(1..2),
+            }]
+        );
+    }
+
+    /// The limit counts characters of both sides together: a pair exactly
+    /// at it keeps its character spans, one character more does not.
+    #[test]
+    fn compare_the_inline_limit_counts_characters_of_both_sides() {
+        let at = |extra: usize| {
+            let half = "é".repeat(INLINE_CHAR_LIMIT / 2 + extra / 2 - 1);
+            compute(&format!("{half}A\n"), &format!("{half}B\n"))
+        };
+        let within = changed_spans(&at(0));
+        let over = changed_spans(&at(2));
+        let prefix = "é".len() * (INLINE_CHAR_LIMIT / 2 - 1);
+        assert_eq!(within[0].a, one(prefix..prefix + 1));
+        assert_eq!(over[0].a.len(), 1);
+        assert_eq!(over[0].a[0].start, 0, "over the limit: the whole line");
+    }
+
+    /// Three phase checks precede the rows; a fourth poll can only come
+    /// from inside `rows`. Supersession that arrives after the line diff
+    /// must stop the computation there rather than let it finish.
+    #[test]
+    fn compare_supersession_stops_inside_the_rows() {
+        let polls = Cell::new(0_u32);
+        let result = AlignedComparison::compute_until(
+            side("a\nb\nc\n"),
+            side("A\nB\nC\n"),
+            CompareMode::Original,
+            NO_IGNORE,
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 3
+            },
+        );
+        assert_eq!(result.err(), Some(Superseded));
+        assert_eq!(polls.get(), 4, "stopped at the first Changed row");
     }
 }

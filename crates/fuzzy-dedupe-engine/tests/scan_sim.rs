@@ -8,11 +8,12 @@
 //! `-E 'test(scan_sim)'` selects them all; nextest's `test()` predicate
 //! matches the test path, not the binary name.
 //!
-//! All timing uses the real clock through the public facade, as the app
-//! sees it: a latency here includes the dispatcher hop, the workers'
-//! acknowledgement, the partial result's assembly and the event queue. The
-//! engines run with the default config, one scan worker per available core,
-//! so a scan of `large` saturates the machine while it is cancelled.
+//! No assertion here depends on how fast the machine is (spec §11.9: CI
+//! does not gate on performance). Clock deadlines are hang guards only;
+//! promptness is asserted as work done, counted in the job's own progress
+//! reports. Latencies are printed for the record. The engines run with the
+//! default config, one scan worker per available core, so a scan of
+//! `large` saturates the machine while it is cancelled.
 
 mod scan_sim {
     use std::collections::BTreeSet;
@@ -32,8 +33,14 @@ mod scan_sim {
     /// fails the test instead of hanging the suite.
     const SCAN_TIMEOUT: Duration = Duration::from_mins(1);
 
-    /// The C-03 and spec §11.9 bound on cancel acknowledgement.
-    const CANCEL_BOUND: Duration = Duration::from_secs(1);
+    /// Progress reports a cancelled scan may still send after the cancel,
+    /// its final report included: the C-03 1 s acknowledgement bound in the
+    /// job's own 50 ms coalescing ticks. The ticks run on the job's
+    /// coordinator, which a loaded machine slows down along with the cancel
+    /// path, so the count holds where a wall-clock bound would flake. A job
+    /// that ignored the cancel would keep reporting until it read all of
+    /// `large`, about 60 ticks.
+    const CANCEL_PROGRESS_STEPS: usize = 20;
 
     fn engine() -> Engine {
         Engine::new(EngineConfig::default()).expect("engine starts")
@@ -248,7 +255,7 @@ mod scan_sim {
     }
 
     #[test]
-    fn scan_sim_cancel_is_acknowledged_within_one_second_under_saturation() {
+    fn scan_sim_cancel_is_acknowledged_promptly_under_saturation() {
         let mut engine = engine();
         let full = fixtures::build(ScenarioKind::Large, ScanId::new(1), DEFAULT_SEED)
             .expect("large")
@@ -273,11 +280,11 @@ mod scan_sim {
             cancel(&mut engine, scan);
             let after = drain_until(&mut engine, SCAN_TIMEOUT, |e| is_terminal(e, scan));
             let acknowledged = after.last().expect("terminal").at;
-            let latency = acknowledged - cancelled_at;
-            worst = worst.max(latency);
+            worst = worst.max(acknowledged - cancelled_at);
+            let further = progress_of(&events_of(&after, scan)).len();
             assert!(
-                latency <= CANCEL_BOUND,
-                "run {run}: cancel acknowledged after {latency:?}"
+                further <= CANCEL_PROGRESS_STEPS,
+                "run {run}: {further} progress reports after the cancel"
             );
 
             let mut events = events_of(&before, scan);
@@ -302,7 +309,7 @@ mod scan_sim {
             );
             assert_eq!(results.setup, setup(), "run {run}: the setup copy is kept");
         }
-        // Reported with `--no-capture`; the assertion above is the gate.
+        // Reported with `--no-capture`, for the record only (§11.9).
         eprintln!("scan_sim cancel acknowledgement, worst of 20 runs: {worst:?}");
     }
 
@@ -329,22 +336,35 @@ mod scan_sim {
     #[test]
     fn scan_sim_superseded_scan_events_are_tagged_and_never_merge() {
         let mut engine = engine();
-        let old = start(&mut engine, request(ScenarioKind::Large));
-        drain_until(
-            &mut engine,
-            SCAN_TIMEOUT,
-            |e| matches!(e, EngineEvent::Scan { scan, event: ScanEvent::Progress(_) } if *scan == old),
-        );
-        // Leave the queue undrained while the old scan keeps reporting, so
-        // its events are still waiting when the new scan becomes current.
-        std::thread::sleep(Duration::from_millis(300));
+        // `running` is superseded while its workers read: its first report
+        // with files read proves it.
+        let running = start(&mut engine, request(ScenarioKind::Large));
+        let early = drain_until(&mut engine, SCAN_TIMEOUT, |e| {
+            matches!(e, EngineEvent::Scan { scan, event: ScanEvent::Progress(p) }
+                if *scan == running && p.files_read > 0)
+        });
+        // `queued` is never drained before `new` becomes current, and every
+        // job sends `Started` before anything else, so at least that event
+        // of a superseded scan is certain to arrive after the new scan
+        // started. Rejected: a fixed sleep, hoping the running scan queues
+        // another report in the meantime.
+        let queued = start(&mut engine, request(ScenarioKind::Large));
         let new = start(&mut engine, request(ScenarioKind::Mixed));
-        assert_ne!(old, new, "scan IDs are fresh");
+        assert!(running < queued && queued < new, "scan IDs are fresh");
 
-        let seen = drain_until(&mut engine, SCAN_TIMEOUT, |e| is_terminal(e, new));
-        // Linger to catch anything the old job might still emit.
+        let mut new_ended = false;
+        let mut queued_started = false;
+        let mut late = drain_until(&mut engine, SCAN_TIMEOUT, |e| {
+            new_ended |= is_terminal(e, new);
+            queued_started |= matches!(
+                e,
+                EngineEvent::Scan { scan, event: ScanEvent::Started } if *scan == queued
+            );
+            new_ended && queued_started
+        });
+        // Linger to catch anything the superseded jobs might still emit. It
+        // can only miss a stray event, never fail a correct run.
         let deadline = Instant::now() + Duration::from_millis(500);
-        let mut late = seen;
         while Instant::now() < deadline {
             late.extend(engine.drain_events(256).into_iter().map(|event| Seen {
                 at: Instant::now(),
@@ -353,22 +373,27 @@ mod scan_sim {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let stale = events_of(&late, old);
         assert!(
-            !stale.is_empty(),
-            "the old scan's queued events arrive after the new scan started"
+            !events_of(&late, queued).is_empty(),
+            "a superseded scan's queued events arrive after the new scan started"
         );
         assert!(
-            late.iter()
-                .all(|s| matches!(s.event.origin(), Origin::Scan(id) if id == old || id == new)),
+            early
+                .iter()
+                .chain(&late)
+                .all(|s| matches!(s.event.origin(), Origin::Scan(id) if [running, queued, new].contains(&id))),
             "every event is tagged with the scan that produced it"
         );
-        assert!(
-            !stale
-                .iter()
-                .any(|e| matches!(e, ScanEvent::Completed(_) | ScanEvent::Partial(_))),
-            "the superseded scan reports no result"
-        );
+        for old in [running, queued] {
+            let mut stale = events_of(&early, old);
+            stale.extend(events_of(&late, old));
+            assert!(
+                !stale
+                    .iter()
+                    .any(|e| matches!(e, ScanEvent::Completed(_) | ScanEvent::Partial(_))),
+                "the superseded scan {old:?} reports no result"
+            );
+        }
 
         let current = events_of(&late, new);
         assert_lifecycle(&current);

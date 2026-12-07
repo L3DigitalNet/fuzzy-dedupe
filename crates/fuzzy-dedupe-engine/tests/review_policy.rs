@@ -202,7 +202,7 @@ mod review_policy {
                         counterpart,
                         basis: CounterpartBasis::Rule,
                         measurement: Some(measurement),
-                        unique_lines,
+                        unique_lines: Some(unique_lines),
                     })
                 };
                 Member {
@@ -479,29 +479,45 @@ mod review_policy {
 
     /// The comparison evidence a generated Compare command carries. Two
     /// variants, so that both modes and a zero and a nonzero Unique count
-    /// reach the policy: evidence only decides a row's Unique count when
-    /// the pair has no direct edge, and there 0 against 2 is exactly the
-    /// owner rule's review boundary.
+    /// reach the policy. Evidence only decides a row's Unique count when
+    /// the pair has no direct edge, and only in Original mode (§10.1 counts
+    /// lines by their original text), so:
+    ///
+    /// - `Original0` is the one variant that can waive review, which keeps
+    ///   the edge-less "Unique 0 queues directly" path in the search;
+    /// - `Normalized2` carries a count the oracle must never adopt, so a
+    ///   policy that took a Normalized count would show 2 where the oracle
+    ///   holds the count unknown, or would overwrite a current Original 0
+    ///   and end an approval the oracle keeps.
+    ///
+    /// Rejected: `Normalized0`, the earlier variant. A policy that adopted
+    /// it over a current `Original0` count would replace 0 with 0 and change
+    /// nothing observable, so that overwrite would go unchecked; with
+    /// `Normalized2` it ends an approval the oracle keeps.
+    /// Rejected: a third variant (`Original2` as well). It adds 60
+    /// operations per 5-member shape to a search whose memory is the
+    /// binding limit (see [`MAX_WORKERS`]); the unit tests cover an
+    /// Original count changing value.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum Ev {
-        Original2,
-        Normalized0,
+        Original0,
+        Normalized2,
     }
 
     impl Ev {
-        const ALL: [Self; 2] = [Self::Original2, Self::Normalized0];
+        const ALL: [Self; 2] = [Self::Original0, Self::Normalized2];
 
         const fn mode(self) -> CompareMode {
             match self {
-                Self::Original2 => CompareMode::Original,
-                Self::Normalized0 => CompareMode::Normalized,
+                Self::Original0 => CompareMode::Original,
+                Self::Normalized2 => CompareMode::Normalized,
             }
         }
 
         const fn unique(self) -> u64 {
             match self {
-                Self::Original2 => 2,
-                Self::Normalized0 => 0,
+                Self::Original0 => 0,
+                Self::Normalized2 => 2,
             }
         }
     }
@@ -532,12 +548,17 @@ mod review_policy {
     /// - review first (owner decision of 2026-11-23): a row needs Review
     ///   unique text exactly when its match is not Same bytes and its
     ///   Unique count against its current counterpart is above 0, or is not
-    ///   known because the comparison it came from is stale;
+    ///   known because the comparison it came from is stale or none in
+    ///   Original mode was accepted;
+    /// - Unique counts lines by their original text (§10.1), so only an
+    ///   Original-mode comparison measures an edge-less pair; a Normalized
+    ///   one still makes its member the counterpart (§10.1) but never sets
+    ///   or replaces the count (issue #66);
     /// - a Compare re-aim that is not refused commits the new counterpart,
     ///   and its invalidations, even when the request then needs review
     ///   (PV-T31-003);
-    /// - fresh comparison evidence for an unchanged edge-less counterpart
-    ///   refreshes its Unique count;
+    /// - fresh Original-mode evidence for an unchanged edge-less
+    ///   counterpart refreshes its Unique count;
     /// - Keep both keeps both displayed files (§11.5);
     /// - Make this the reference in the C-05 order;
     /// - Queue identical copies: counterpart is the reference, Same bytes
@@ -574,12 +595,22 @@ mod review_policy {
             }
         }
 
+        /// The link the row publishes. Its Unique count is the one the
+        /// review rule reads, so Findings never shows a count the gate does
+        /// not hold: an edge's own value, or a Compare measurement still
+        /// bound to the current observation, else `None` (unknown).
         fn link(&self, group: &Group, file: FileId) -> Option<CounterpartLink> {
             if file == self.reference {
                 return None;
             }
-            if let Some((link, _)) = self.chosen.get(&file) {
-                return Some(*link);
+            if let Some((link, measured)) = self.chosen.get(&file) {
+                let mut link = *link;
+                let current = edge_of(&group.edges, file, link.counterpart).is_some()
+                    || *measured == Some(self.against(file, link.counterpart));
+                if !current {
+                    link.unique_lines = None;
+                }
+                return Some(link);
             }
             let counterpart = oracle_rule(&group.edges, self.reference, file)?;
             let (measurement, unique_lines) =
@@ -588,7 +619,7 @@ mod review_policy {
                 counterpart,
                 basis: CounterpartBasis::Rule,
                 measurement: Some(measurement),
-                unique_lines,
+                unique_lines: Some(unique_lines),
             })
         }
 
@@ -610,15 +641,9 @@ mod review_policy {
             self.against(file, self.counterpart(group, file).unwrap_or(file))
         }
 
-        /// The row's Unique count, if known: an edge's own value, or a
-        /// Compare measurement still bound to the current observation.
+        /// The row's Unique count, if known: the published link's own.
         fn unique(&self, group: &Group, file: FileId) -> Option<u64> {
-            let link = self.link(group, file)?;
-            if edge_of(&group.edges, file, link.counterpart).is_some() {
-                return Some(link.unique_lines);
-            }
-            let measured = self.chosen.get(&file).and_then(|(_, m)| *m)?;
-            (measured == self.against(file, link.counterpart)).then_some(link.unique_lines)
+            self.link(group, file)?.unique_lines
         }
 
         /// The owner's review rule (see the type's rule list): never for the
@@ -642,31 +667,39 @@ mod review_policy {
         }
 
         /// Records a Compare review of `file` against `counterpart` under
-        /// evidence `ev`, as §10.1 makes the reviewed member the counterpart.
-        /// A direct edge supplies the measurement and Unique count; without
-        /// one the Unique count is the comparison's, measured under the
-        /// current binding. Reviewing the current counterpart again keeps
-        /// the link and, for an edge-less pair, takes the fresh count.
+        /// evidence `ev`, as §10.1 makes the reviewed member the counterpart,
+        /// in either mode. A direct edge supplies the measurement and Unique
+        /// count. Without one, §10.1 defines Unique by original text, so
+        /// only Original evidence is a count, measured under the current
+        /// binding; Normalized evidence leaves the count unknown (`None`, no
+        /// binding) on a new choice and untouched on the current one.
+        /// Reviewing the current counterpart again keeps the link and, for
+        /// an edge-less pair under Original evidence, takes the fresh count.
         /// Returns whether the counterpart changed.
         fn choose(&mut self, group: &Group, file: FileId, counterpart: FileId, ev: Ev) -> bool {
             let e = edge_of(&group.edges, file, counterpart);
+            let original = ev.mode() == CompareMode::Original;
             let measured = self.against(file, counterpart);
             if self.counterpart(group, file) == Some(counterpart) {
-                if e.is_none() {
+                if e.is_none() && original {
                     let (link, at) = self.chosen.get_mut(&file).expect("edge-less is chosen");
-                    link.unique_lines = ev.unique();
+                    link.unique_lines = Some(ev.unique());
                     *at = Some(measured);
                 }
                 return false;
             }
+            let (unique_lines, at) = match e {
+                Some(e) => (Some(seen_from(e, file).1), None),
+                None if original => (Some(ev.unique()), Some(measured)),
+                None => (None, None),
+            };
             let link = CounterpartLink {
                 counterpart,
                 basis: CounterpartBasis::ReviewedInCompare,
                 measurement: e.map(|e| seen_from(e, file).0),
-                unique_lines: e.map_or(ev.unique(), |e| seen_from(e, file).1),
+                unique_lines,
             };
-            self.chosen
-                .insert(file, (link, e.is_none().then_some(measured)));
+            self.chosen.insert(file, (link, at));
             true
         }
 
@@ -2619,7 +2652,7 @@ mod review_policy {
     fn fresh_evidence_refreshes_an_edge_less_unique_count() {
         let mut service = loaded(&edge_less_choice());
         let first = run_measured(&mut service, compare_ack(2, 3), CompareMode::Original, 2);
-        assert_eq!(link_of(&first, 2).unique_lines, 2);
+        assert_eq!(link_of(&first, 2).unique_lines, Some(2));
         let touched = run(&mut service, touch(2));
         assert_eq!(
             touched.invalidated,
@@ -2627,7 +2660,7 @@ mod review_policy {
         );
         let fresh = run_measured(&mut service, compare_ack(2, 3), CompareMode::Original, 9);
         let link = link_of(&fresh, 2);
-        assert_eq!((link.counterpart, link.unique_lines), (id(3), 9));
+        assert_eq!((link.counterpart, link.unique_lines), (id(3), Some(9)));
     }
 
     /// Review item 2 with the owner's review rule: an edge-less count of 0
@@ -2638,13 +2671,7 @@ mod review_policy {
     fn a_stale_compare_count_needs_review_again() {
         let mut service = loaded(&edge_less_choice());
         assert_eq!(
-            run_measured(
-                &mut service,
-                compare_queue(2, 3),
-                CompareMode::Normalized,
-                0
-            )
-            .status,
+            run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 0).status,
             ReviewStatus::Queued { files: 1 }
         );
         let touched = run(&mut service, touch(3));
@@ -2664,6 +2691,154 @@ mod review_policy {
             run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 0).status,
             ReviewStatus::Queued { files: 1 }
         );
+    }
+
+    /// Issue #66: §10.1 counts Unique lines by their original text, so a
+    /// Compare measurement in the Normalized view is never a Unique count.
+    /// On an edge-less pair a Normalized count of 0 must not let any entry
+    /// point queue the row without Review unique text, and must not become
+    /// the count Findings shows; an Original count of 0 then does waive it.
+    /// The defect queued the row from the first Normalized/0 request.
+    #[test]
+    fn normalized_evidence_never_waives_review_unique_text() {
+        let needs_review = ReviewStatus::NeedsReview {
+            file: id(2),
+            counterpart: id(3),
+        };
+        for origin in ALL_ORIGINS {
+            let mut service = loaded(&edge_less_choice());
+            // The Normalized review still makes 3 the counterpart (§10.1),
+            // which the non-Compare origins below must name.
+            let chose = run_measured(
+                &mut service,
+                compare_queue(2, 3),
+                CompareMode::Normalized,
+                0,
+            );
+            assert_eq!(chose.status, needs_review, "{origin:?}");
+            assert_eq!(link_of(&chose, 2).counterpart, id(3), "{origin:?}");
+            assert_eq!(
+                decision_of(&chose, 2),
+                Some(MemberDecision::ReviewFirst),
+                "{origin:?}: the count is unknown, not 0"
+            );
+            let request = request_from(origin, 2, 3);
+            let outcome = if origin == QueueOrigin::Compare {
+                run_measured(&mut service, request, CompareMode::Normalized, 0)
+            } else {
+                run(&mut service, request)
+            };
+            assert_eq!(outcome.status, needs_review, "{origin:?}");
+            assert!(queued(&service).is_empty(), "{origin:?}");
+            assert_eq!(
+                run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 0).status,
+                ReviewStatus::Queued { files: 1 },
+                "{origin:?}"
+            );
+        }
+
+        // A nonzero Normalized count is not adopted either: the link keeps
+        // the count unknown, not the normalized 5.
+        let mut service = loaded(&edge_less_choice());
+        let chose = run_measured(&mut service, compare_ack(2, 3), CompareMode::Normalized, 5);
+        assert_eq!(link_of(&chose, 2).unique_lines, None);
+    }
+
+    /// Issue #66: Normalized evidence for the same edge-less pair neither
+    /// erases nor replaces a current Original count. The approval that the
+    /// Original 0 allowed survives a later Normalized review reporting 7,
+    /// and the row still shows 0.
+    #[test]
+    fn normalized_evidence_keeps_a_current_original_count() {
+        let mut service = loaded(&edge_less_choice());
+        let queued_now = run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 0);
+        assert_eq!(queued_now.status, ReviewStatus::Queued { files: 1 });
+        let binding = view(&service).queued(id(2)).expect("queued").binding;
+        let normalized = run_measured(
+            &mut service,
+            compare_queue(2, 3),
+            CompareMode::Normalized,
+            7,
+        );
+        assert_eq!(normalized.status, ReviewStatus::Applied);
+        assert!(normalized.invalidated.is_empty(), "{normalized:?}");
+        assert!(normalized.changed.is_empty(), "{normalized:?}");
+        assert_eq!(
+            view(&service).queued(id(2)).map(|q| q.binding),
+            Some(binding)
+        );
+
+        // After the Original count goes stale, Normalized evidence does not
+        // make it known again: the row needs review until Original evidence.
+        run(&mut service, touch(3));
+        let normalized = run_measured(
+            &mut service,
+            compare_queue(2, 3),
+            CompareMode::Normalized,
+            0,
+        );
+        assert_eq!(
+            normalized.status,
+            ReviewStatus::NeedsReview {
+                file: id(2),
+                counterpart: id(3)
+            }
+        );
+    }
+
+    /// The Unique value `file`'s changed row publishes, which presentation
+    /// shows in the Findings Unique column.
+    fn published_unique(outcome: &ReviewOutcome, file: u64) -> Option<u64> {
+        link_of(outcome, file).unique_lines
+    }
+
+    /// Review findings 1 and 15: a row whose Unique count against its
+    /// counterpart is unknown publishes no count. A Normalized review of an
+    /// edge-less pair makes the member the counterpart without measuring
+    /// it; the defect published a placeholder 0 on a row that said Review
+    /// first, a false statement that deleting it would lose nothing.
+    #[test]
+    fn an_unmeasured_compare_counterpart_publishes_no_unique_count() {
+        for unique in [0, 5] {
+            let mut service = loaded(&edge_less_choice());
+            let chose = run_measured(
+                &mut service,
+                compare_queue(2, 3),
+                CompareMode::Normalized,
+                unique,
+            );
+            assert_eq!(link_of(&chose, 2).counterpart, id(3), "normalized {unique}");
+            assert_eq!(
+                decision_of(&chose, 2),
+                Some(MemberDecision::ReviewFirst),
+                "normalized {unique}"
+            );
+            assert_eq!(published_unique(&chose, 2), None, "normalized {unique}");
+        }
+    }
+
+    /// Review findings 1 and 15, stale case: once an Original count no
+    /// longer describes the pair (either file's snapshot or the rules
+    /// changed), the row publishes no count until fresh Original evidence,
+    /// exactly while the review gate treats the count as unknown. The
+    /// defect kept publishing the old count.
+    #[test]
+    fn a_stale_compare_count_is_published_as_unknown() {
+        for stale in [touch(2), touch(3), rules(2)] {
+            let at = format!("{stale:?}");
+            let mut service = loaded(&edge_less_choice());
+            let measured = run_measured(&mut service, compare_ack(2, 3), CompareMode::Original, 4);
+            assert_eq!(published_unique(&measured, 2), Some(4), "{at}");
+            let went_stale = run(&mut service, stale);
+            assert_eq!(published_unique(&went_stale, 2), None, "{at}");
+            assert_eq!(
+                decision_of(&went_stale, 2),
+                Some(MemberDecision::ReviewFirst),
+                "{at}"
+            );
+            let fresh = run_measured(&mut service, compare_ack(2, 3), CompareMode::Original, 6);
+            assert_eq!(published_unique(&fresh, 2), Some(6), "{at}");
+        }
     }
 
     /// Owner decision of 2026-11-23 (review item 4): a Similar or
@@ -2749,12 +2924,7 @@ mod review_policy {
         );
 
         let mut service = loaded(&edge_less_choice());
-        run_measured(
-            &mut service,
-            compare_queue(2, 3),
-            CompareMode::Normalized,
-            0,
-        );
+        run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 0);
         let binding = view(&service).queued(id(2)).expect("queued").binding;
         let raised = run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 2);
         assert_eq!(
@@ -2771,12 +2941,7 @@ mod review_policy {
         assert_eq!(view(&service).queued(id(2)), None);
 
         let mut service = loaded(&edge_less_choice());
-        run_measured(
-            &mut service,
-            compare_queue(2, 3),
-            CompareMode::Normalized,
-            0,
-        );
+        run_measured(&mut service, compare_queue(2, 3), CompareMode::Original, 0);
         let acked = run_measured(&mut service, compare_ack(2, 3), CompareMode::Original, 2);
         assert!(acked.invalidated.is_empty(), "{acked:?}");
         assert_eq!(

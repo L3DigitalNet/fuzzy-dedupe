@@ -345,7 +345,7 @@ pub fn large_pair_scenario(scan: ScanId, seed: u64) -> Scenario {
                 counterpart: a,
                 basis: CounterpartBasis::Rule,
                 measurement: Some(measurement.mirrored()),
-                unique_lines: unique_b.count(),
+                unique_lines: Some(unique_b.count()),
             }),
         ),
     ];

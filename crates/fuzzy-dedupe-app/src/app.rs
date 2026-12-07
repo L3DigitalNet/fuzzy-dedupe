@@ -17,18 +17,26 @@
 //! dispatch queues (plan D-008). Drawing therefore never calls the engine,
 //! a platform adapter or the filesystem (spec §5.2).
 //!
-//! Logging (spec §18.5, NFR-009, plan D-015): daily files from
-//! `tracing-appender` in the platform-resolved `logs/` directory, at info
-//! unless `RUST_LOG` says otherwise. The roller has no file-count cap; age
-//! expiry is the retention rule and runs only through the C-07
-//! [`expire_logs`], at startup and at each change of date, outside the UI
-//! pass. This crate holds no delete call.
+//! Logging (spec §18.5, NFR-009, plan D-015): daily files from the
+//! platform's [`DailyLogWriter`] in the platform-resolved `logs/` directory,
+//! behind `tracing-appender`'s non-blocking worker, at info unless
+//! `RUST_LOG` says otherwise. The writer has no file-count cap; age expiry
+//! is the retention rule and runs only through the C-07 [`expire_logs`], at
+//! startup and at each change of date, outside the UI pass. This crate
+//! holds no delete call.
+//!
+//! Rejected: `tracing-appender`'s own daily roller. It opens the day's
+//! predictable file name with a plain append-or-create, so a symbolic or
+//! hard link planted there had the app append its log to the link's
+//! target. [`DailyLogWriter`] opens every file through the app-owned
+//! writer, which refuses a link at the name or at the log directory.
 //!
 //! Cross-file contract with `fuzzy-dedupe-platform/src/log_retention.rs`:
-//! the roller's prefix, suffix and daily UTC rotation must produce
-//! [`log_file_name`] exactly, and expiry must be given the date in the same
-//! UTC time base ([`LogDate::today_utc`]). Any other naming makes every log
-//! "not ours" to the expiry, so logs would silently never expire;
+//! the writer names each file with
+//! [`log_file_name`](fuzzy_dedupe_platform::log_retention::log_file_name)
+//! for the UTC date, and expiry must be given the date in the same UTC time
+//! base ([`LogDate::today_utc`]). Any other naming makes every log "not
+//! ours" to the expiry, so logs would silently never expire;
 //! `tests/shell.rs` pins the file name.
 
 use std::sync::Arc;
@@ -41,9 +49,8 @@ use fuzzy_dedupe_engine::service::{Engine, EngineConfig, ReviewCommand, ReviewSt
 use fuzzy_dedupe_platform::app_files::{AppFileError, AppFiles};
 use fuzzy_dedupe_platform::dirs::AppDirs;
 use fuzzy_dedupe_platform::fonts::{FontLookup, SystemFontLookup};
-use fuzzy_dedupe_platform::log_retention::{
-    LOG_FILE_PREFIX, LOG_FILE_SUFFIX, LogDate, expire_logs,
-};
+use fuzzy_dedupe_platform::log_retention::{LogDate, expire_logs};
+use fuzzy_dedupe_platform::log_writer::DailyLogWriter;
 use fuzzy_dedupe_platform::open::{Location, OpenError, OpenHandle, Opener, SystemOpener};
 use fuzzy_dedupe_platform::picker::{FolderPicker, PortalPicker};
 use tracing_subscriber::filter::{LevelFilter, Targets};
@@ -81,6 +88,15 @@ pub fn viewport() -> egui::ViewportBuilder {
 
 /// [`viewport`] with the remembered size and maximized state, never below
 /// the minimum (DR-009; no position is remembered).
+///
+/// The remembered size is zoom-independent (see [`unzoomed_size`]) and is
+/// passed on unscaled. `egui_winit::create_winit_window_attributes`
+/// multiplies it by the context's zoom factor, and eframe 0.37 creates the
+/// window from a fresh context at zoom 1.0, before the app creator runs and
+/// long before `apply_preferences` restores the saved zoom. Rejected:
+/// storing egui's `inner_rect` size as reported, which is in points at the
+/// current zoom, so any zoom but 100% reopened the window at 1/zoom of its
+/// size.
 #[must_use]
 pub fn viewport_for(preferences: &PreferencesState) -> egui::ViewportBuilder {
     match preferences.window {
@@ -120,13 +136,13 @@ pub fn launch_preferences(dirs: &AppDirs, isolate: bool) -> PreferencesState {
     }
 }
 
-/// The current date in the log roller's time base. Injected so tests can
+/// The current date in the log writer's time base (UTC). Injected so tests can
 /// move the date across a rollover.
 pub trait Clock {
     fn today(&self) -> LogDate;
 }
 
-/// Today's UTC date, matching `tracing-appender`'s daily file names.
+/// Today's UTC date, matching [`DailyLogWriter`]'s daily file names.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
@@ -162,20 +178,29 @@ pub fn platform_log_expiry(dirs: AppDirs) -> LogExpiry {
 pub enum LogSetupError {
     /// The log directory could not be created through the app-owned writer.
     Directory(AppFileError),
-    /// The roller could not open its file.
-    Roller(tracing_appender::rolling::InitError),
+    /// Today's file could not be opened. A link or a non-plain file at
+    /// its name is refused with [`std::io::ErrorKind::PermissionDenied`],
+    /// and nothing was written to it.
+    File(std::io::Error),
 }
 
 impl std::fmt::Display for LogSetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Directory(err) => write!(f, "log directory: {err}"),
-            Self::Roller(err) => write!(f, "log file: {err}"),
+            Self::File(err) => write!(f, "log file: {err}"),
         }
     }
 }
 
-impl std::error::Error for LogSetupError {}
+impl std::error::Error for LogSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Directory(err) => Some(err),
+            Self::File(err) => Some(err),
+        }
+    }
+}
 
 /// The level filter for a `RUST_LOG` value: info when unset, empty or
 /// unparseable (the last also reported in the returned flag), otherwise the
@@ -209,24 +234,44 @@ pub struct LogSetup<S> {
 ///
 /// # Errors
 ///
-/// [`LogSetupError`] when the directory or the file cannot be opened.
+/// [`LogSetupError`] when the directory or today's file cannot be opened,
+/// a link at either included.
 pub fn log_subscriber(
     dirs: &AppDirs,
     rust_log: Option<&str>,
 ) -> Result<LogSetup<impl tracing::Subscriber + Send + Sync + 'static>, LogSetupError> {
+    log_subscriber_dated(dirs, rust_log, LogDate::today_utc)
+}
+
+/// As [`log_subscriber`], with the file's date taken from `today` (called
+/// once per write) instead of the UTC system clock, so tests can aim the
+/// writer at a fixed day's file name.
+///
+/// # Errors
+///
+/// As [`log_subscriber`].
+pub fn log_subscriber_dated(
+    dirs: &AppDirs,
+    rust_log: Option<&str>,
+    today: impl FnMut() -> LogDate + Send + 'static,
+) -> Result<LogSetup<impl tracing::Subscriber + Send + Sync + 'static>, LogSetupError> {
+    // Kept although `open_today` would create the directory too: it keeps a
+    // directory failure reported as one, distinct from a refused file.
     AppFiles::new(dirs)
         .ensure_dir(dirs.log_dir())
         .map_err(LogSetupError::Directory)?;
-    // No `max_log_files`: a count cap would delete by count, not age, and
+    // Opened eagerly: the writer itself opens lazily and retries every
+    // write, so without this a refused file would never surface at startup
+    // and the app would run with every event silently dropped by the
+    // non-blocking worker. After a later failure (the file removed or
+    // replaced by a link while the app runs) the writer keeps retrying on
+    // each write; nothing reaches the link's target in the meantime.
+    // No file-count cap: a count cap would delete by count, not age, and
     // intermittent use makes a few daily files span far more than 7 days
     // (plan D-015). Expiry by age is `expire_logs`' job alone.
-    let roller = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix(LOG_FILE_PREFIX)
-        .filename_suffix(LOG_FILE_SUFFIX)
-        .build(dirs.log_dir())
-        .map_err(LogSetupError::Roller)?;
-    let (writer, guard) = tracing_appender::non_blocking(roller);
+    let mut file = DailyLogWriter::with_clock(dirs, today);
+    file.open_today().map_err(LogSetupError::File)?;
+    let (writer, guard) = tracing_appender::non_blocking(file);
     let (filter, parsed) = level_filter(rust_log);
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -303,14 +348,87 @@ pub struct FuzzyDedupeApp {
     /// The preferences as last written (or loaded); a difference is a
     /// change to write.
     saved_preferences: PreferencesState,
-    last_preferences_write: Option<Instant>,
-    /// The window size and maximized state egui last reported.
-    observed_window: Option<(Vec2, bool)>,
+    /// When writes are due, and the failure streak's length.
+    preferences_writes: WriteStreak,
+    /// The window as `record_window` last saw it.
+    observed_window: WindowObserver,
 }
 
 /// Preference writes happen at most this often while a value keeps
 /// changing (a window drag resizes every frame), and once more on exit.
 pub const PREFERENCES_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest wait between retries of a failing preferences write.
+pub const PREFERENCES_RETRY_CAP: Duration = Duration::from_mins(1);
+
+/// How long after a write attempt the next may start, given the failed
+/// writes in a row so far: [`PREFERENCES_WRITE_INTERVAL`] with none, then
+/// doubling from it per failure (2 s, 4 s, 8 s, ...) up to
+/// [`PREFERENCES_RETRY_CAP`].
+///
+/// A failed write leaves the preferences unsaved, so without a backoff the
+/// throttle alone retried, and warned, every second for as long as the
+/// disk stayed full or read-only.
+#[must_use]
+pub fn preferences_write_delay(failures: u32) -> Duration {
+    // 2^16 s is far past the cap; the bound keeps the shift in range.
+    let factor = 1_u32 << failures.min(16);
+    PREFERENCES_WRITE_INTERVAL
+        .saturating_mul(factor)
+        .min(PREFERENCES_RETRY_CAP)
+}
+
+/// The bookkeeping of preference write attempts: when the last was tried
+/// and how many have failed in a row. `write_preferences` owns the policy
+/// (what to write, what to log); this owns only the timing and the count,
+/// with the clock passed in so it can be tested without waiting.
+#[derive(Debug, Default)]
+struct WriteStreak {
+    /// When the last write was tried, successful or not.
+    last_attempt: Option<Instant>,
+    /// Failed writes in a row: the backoff's exponent, and what keeps a
+    /// failure streak to one warning.
+    failures: u32,
+}
+
+impl WriteStreak {
+    /// Whether an unforced write may start at `now`.
+    fn due(&self, now: Instant) -> bool {
+        self.last_attempt.is_none_or(|at| {
+            now.saturating_duration_since(at) >= preferences_write_delay(self.failures)
+        })
+    }
+
+    /// Records an attempt starting at `now`.
+    fn attempted(&mut self, now: Instant) {
+        self.last_attempt = Some(now);
+    }
+
+    /// Ends the streak after a successful write; the failures it had.
+    fn succeeded(&mut self) -> u32 {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// Counts a failed write; the streak's length including it.
+    fn failed(&mut self) -> u32 {
+        self.failures = self.failures.saturating_add(1);
+        self.failures
+    }
+
+    /// Ends the streak because nothing is left to write: the preferences
+    /// went back to the saved value. Without this, a streak the user undid
+    /// carried over to the next, unrelated failure, which then logged its
+    /// first failure at debug instead of warning and waited the old
+    /// backoff (up to [`PREFERENCES_RETRY_CAP`]) for its first attempt.
+    ///
+    /// The last attempt's time is kept: the next change is then due at
+    /// [`PREFERENCES_WRITE_INTERVAL`] after it, the normal throttle.
+    /// Rejected: clearing it, which would let undo-and-redo toggling start
+    /// a write on every change, unthrottled.
+    fn settled(&mut self) {
+        self.failures = 0;
+    }
+}
 
 /// Rounds of follow-up intents dispatched per frame: an intent's dispatch
 /// may queue more (a popup's `open` asking for its comparison), which may
@@ -342,6 +460,32 @@ impl FuzzyDedupeApp {
         deps: AppDeps,
         startup: StartupScenario,
     ) -> std::io::Result<Self> {
+        // A measurement run starts on the defaults, not the saved file
+        // (`FrameHook::isolates_preferences`); `write_preferences` keeps the
+        // other half of that contract.
+        let preferences = launch_preferences(&deps.dirs, deps.measure.isolates_preferences());
+        Self::with_preferences(ctx, deps, startup, preferences)
+    }
+
+    /// [`FuzzyDedupeApp::with_startup`] on `preferences` already loaded,
+    /// which it does not read again. [`run`] loads them once, before the
+    /// window exists, to size the window, and hands the same value in here;
+    /// a second `preferences::load` would repeat every warning it logs.
+    ///
+    /// `preferences` must be [`launch_preferences`]'s answer for
+    /// `deps.measure`: the defaults while the hook isolates the preferences.
+    /// `write_preferences` compares against them, so a value other than the
+    /// file's would be written over it at the first change.
+    ///
+    /// # Errors
+    ///
+    /// As [`FuzzyDedupeApp::new`].
+    pub fn with_preferences(
+        ctx: &Context,
+        deps: AppDeps,
+        startup: StartupScenario,
+        preferences: PreferencesState,
+    ) -> std::io::Result<Self> {
         let AppDeps {
             dirs,
             opener,
@@ -365,10 +509,6 @@ impl FuzzyDedupeApp {
         // Before the first pass, so every icon draws on the first frame.
         glyphs::install(ctx);
 
-        // A measurement run starts on the defaults, not the saved file
-        // (`FrameHook::isolates_preferences`); `write_preferences` keeps the
-        // other half of that contract.
-        let preferences = launch_preferences(&dirs, measure.isolates_preferences());
         let mut state = PresentationState {
             preferences,
             ..PresentationState::default()
@@ -388,8 +528,8 @@ impl FuzzyDedupeApp {
             intents_last_frame: 0,
             cpu_usage: None,
             saved_preferences,
-            last_preferences_write: None,
-            observed_window: None,
+            preferences_writes: WriteStreak::default(),
+            observed_window: WindowObserver::default(),
         })
     }
 
@@ -479,26 +619,46 @@ impl FuzzyDedupeApp {
         }
     }
 
-    /// Writes changed preferences through T20's `preferences::store`, at
-    /// most once per [`PREFERENCES_WRITE_INTERVAL`] unless `force`. A failed
-    /// write is logged and retried on the next change (C-08: a failure is
-    /// never fatal). Writes nothing, not even on exit, while the hook
-    /// isolates the preferences (a measurement run).
+    /// Writes changed preferences through T20's `preferences::store`, no
+    /// sooner after the last attempt than [`preferences_write_delay`]
+    /// allows, unless `force` (the exit write, always attempted). A failed
+    /// write is retried with that backoff while the preferences still
+    /// differ (C-08: a failure is never fatal); the first failure of a
+    /// streak warns and later ones log at debug, so a read-only disk costs
+    /// one warning, not one a second. A streak ends at a successful write
+    /// or when the preferences return to the saved value, since either
+    /// leaves nothing to retry. Writes nothing, not even on exit,
+    /// while the hook isolates the preferences (a measurement run).
     fn write_preferences(&mut self, force: bool) {
-        if self.measure.isolates_preferences() || self.state.preferences == self.saved_preferences {
+        if self.measure.isolates_preferences() {
             return;
         }
-        let due = self
-            .last_preferences_write
-            .is_none_or(|at| at.elapsed() >= PREFERENCES_WRITE_INTERVAL);
-        if !force && !due {
+        if self.state.preferences == self.saved_preferences {
+            self.preferences_writes.settled();
             return;
         }
-        self.last_preferences_write = Some(Instant::now());
+        let now = Instant::now();
+        if !force && !self.preferences_writes.due(now) {
+            return;
+        }
+        self.preferences_writes.attempted(now);
         let files = AppFiles::new(&self.services.dirs);
         match preferences::store(&files, &self.services.dirs, &self.state.preferences) {
-            Ok(()) => self.saved_preferences = self.state.preferences.clone(),
-            Err(err) => tracing::warn!(%err, "preferences not written"),
+            Ok(()) => {
+                let failures = self.preferences_writes.succeeded();
+                if failures > 0 {
+                    tracing::info!(failures, "preferences written after failed attempts");
+                }
+                self.saved_preferences = self.state.preferences.clone();
+            }
+            Err(err) => {
+                let failures = self.preferences_writes.failed();
+                if failures == 1 {
+                    tracing::warn!(%err, "preferences not written; retrying with backoff");
+                } else {
+                    tracing::debug!(%err, failures, "preferences still not written");
+                }
+            }
         }
     }
 
@@ -536,17 +696,9 @@ impl eframe::App for FuzzyDedupeApp {
 
 /// Copies the window's size and maximized state into the preferences when
 /// they change (DR-009; never its position). A minimized or not yet
-/// reported window leaves them as they are.
-///
-/// The first report only seeds `observed`: the window opening at its
-/// restored or default size is not a change, and C-08 forbids rewriting an
-/// unreadable or newer `preferences.toml` until the user changes something.
-fn record_window(
-    ctx: &Context,
-    observed: &mut Option<(Vec2, bool)>,
-    state: &mut PresentationState,
-) {
-    let (size, maximized, minimized) = ctx.input(|i| {
+/// reported window leaves them as they are. See [`observe_window`].
+fn record_window(ctx: &Context, observer: &mut WindowObserver, state: &mut PresentationState) {
+    let (inner, maximized, minimized) = ctx.input(|i| {
         let viewport = i.viewport();
         (
             viewport.inner_rect.map(|r| r.size()),
@@ -554,17 +706,99 @@ fn record_window(
             viewport.minimized,
         )
     });
-    let (Some(size), Some(maximized)) = (size, maximized) else {
-        return;
+    let report = WindowReport {
+        inner,
+        maximized,
+        minimized,
+        zoom: ctx.zoom_factor(),
     };
-    if minimized == Some(true) {
-        return;
+    if let Some(next) = observe_window(observer, report, state.preferences.window) {
+        state.preferences.window = Some(next);
     }
-    let previous = observed.replace((size, maximized));
-    if previous.is_none_or(|seen| seen == (size, maximized)) {
-        return;
+}
+
+/// One pass's window facts, as egui reports them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowReport {
+    /// `ViewportInfo::inner_rect`'s size, in points.
+    inner: Option<Vec2>,
+    maximized: Option<bool>,
+    minimized: Option<bool>,
+    /// This pass's zoom factor (`Context::zoom_factor`).
+    zoom: f32,
+}
+
+/// What [`observe_window`] carries from one pass to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WindowObserver {
+    /// The previous pass's zoom factor: the one this pass's `inner` was
+    /// measured at (see [`observe_window`]).
+    previous_zoom: Option<f32>,
+    /// The zoom-independent size and maximized state last seen.
+    seen: Option<(Vec2, bool)>,
+}
+
+/// Two sizes closer than this, in logical pixels, are the same window size.
+/// The point-to-logical round trip in `f32` drifts by about 1e-3 at window
+/// sizes; a real resize moves at least one physical pixel, which is at
+/// least 1/4 logical pixel at any common scale factor.
+const SAME_SIZE_TOLERANCE: f32 = 0.01;
+
+/// The window's size in points at zoom 1.0 (logical pixels), from `inner`
+/// in points as measured at `zoom`: the size that keeps the window's
+/// physical size whatever zoom the next start applies. Rounded to 1/100 so
+/// the stored value is stable across zoom round trips.
+#[must_use]
+pub fn unzoomed_size(inner: Vec2, zoom: f32) -> Vec2 {
+    let logical = inner * zoom;
+    Vec2::new(
+        (logical.x * 100.0).round() / 100.0,
+        (logical.y * 100.0).round() / 100.0,
+    )
+}
+
+/// The window preference to store after this pass, or `None` to leave
+/// `current` as it is. Pure: [`record_window`] feeds it egui's report.
+///
+/// Measurement zoom. egui-winit measures `inner_rect` before the pass
+/// begins, in points at the zoom then in effect, which is the previous
+/// pass's: a zoom set during a pass is applied only at the start of the
+/// next (`Context::set_zoom_factor`), after that measurement. So on the
+/// pass a zoom change lands, `inner` is still in the old zoom's points.
+/// Converting with the previous pass's zoom keeps a zoom change without a
+/// resize from reading as one; converting with this pass's would record a
+/// bogus size for that one pass and write it.
+///
+/// The first report only seeds the observer: the window opening at its
+/// restored or default size is not a change, and C-08 forbids rewriting an
+/// unreadable or newer `preferences.toml` until the user changes something.
+fn observe_window(
+    observer: &mut WindowObserver,
+    report: WindowReport,
+    current: Option<WindowPreference>,
+) -> Option<WindowPreference> {
+    // Updated on every pass, reported or not, so a zoom change while the
+    // window is minimized is not mistaken for the measurement zoom later.
+    let measured_zoom = observer
+        .previous_zoom
+        .replace(report.zoom)
+        .unwrap_or(report.zoom);
+    let (Some(inner), Some(maximized)) = (report.inner, report.maximized) else {
+        return None;
+    };
+    if report.minimized == Some(true) {
+        return None;
     }
-    let current = state.preferences.window;
+    let size = unzoomed_size(inner, measured_zoom);
+    let previous = observer.seen.replace((size, maximized));
+    let unchanged = previous.is_none_or(|(seen, was_maximized)| {
+        was_maximized == maximized
+            && (seen.x - size.x).abs() < SAME_SIZE_TOLERANCE
+            && (seen.y - size.y).abs() < SAME_SIZE_TOLERANCE
+    });
+    if unchanged {
+        return None;
+    }
     // A maximized window keeps the size it would restore to.
     let (width, height) = match current {
         Some(previous) if maximized => (previous.width, previous.height),
@@ -575,9 +809,7 @@ fn record_window(
         height,
         maximized,
     };
-    if current != Some(next) {
-        state.preferences.window = Some(next);
-    }
+    (current != Some(next)).then_some(next)
 }
 
 /// Applies the theme override and zoom preferences, only when they differ
@@ -741,14 +973,170 @@ pub fn run() -> eframe::Result {
         }
     };
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting");
+    // Loaded once, here, because the window needs the size before the app
+    // exists; the app is handed the same value. `measure::active()` is true
+    // exactly when `AppDeps::system`'s hook isolates the preferences, which
+    // is the contract `with_preferences` asks for.
+    let preferences = launch_preferences(&dirs, crate::measure::active());
     let result = eframe::run_native(
         APP_TITLE,
-        native_options_for(&launch_preferences(&dirs, crate::measure::active())),
+        native_options_for(&preferences),
         Box::new(move |cc| {
-            let app = FuzzyDedupeApp::new(&cc.egui_ctx, AppDeps::system(dirs))?;
+            let app = FuzzyDedupeApp::with_preferences(
+                &cc.egui_ctx,
+                AppDeps::system(dirs),
+                crate::measure::startup(),
+                preferences,
+            )?;
             Ok(Box::new(app))
         }),
     );
     drop(log_guard);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::Vec2;
+
+    use super::{
+        PREFERENCES_RETRY_CAP, PREFERENCES_WRITE_INTERVAL, WindowObserver, WindowReport,
+        WriteStreak, observe_window, preferences_write_delay, unzoomed_size,
+    };
+    use crate::presentation::state::WindowPreference;
+
+    /// A pass's report for a window `logical` logical pixels in size,
+    /// measured at `measured_zoom` while the pass runs at `zoom`.
+    fn report(logical: Vec2, measured_zoom: f32, zoom: f32) -> WindowReport {
+        WindowReport {
+            inner: Some(logical / measured_zoom),
+            maximized: Some(false),
+            minimized: Some(false),
+            zoom,
+        }
+    }
+
+    fn window(width: f32, height: f32) -> WindowPreference {
+        WindowPreference {
+            width,
+            height,
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn unzoomed_size_is_points_at_zoom_one() {
+        assert_eq!(
+            unzoomed_size(Vec2::new(1280.0, 768.0), 1.25),
+            Vec2::new(1600.0, 960.0)
+        );
+        assert_eq!(
+            unzoomed_size(Vec2::new(1600.0, 960.0), 1.0),
+            Vec2::new(1600.0, 960.0)
+        );
+        // 1600 / 1.1 points back at 1.1 is 1600 again, not 1599.9999.
+        assert_eq!(
+            unzoomed_size(Vec2::new(1600.0, 960.0) / 1.1, 1.1),
+            Vec2::new(1600.0, 960.0)
+        );
+    }
+
+    /// The regression: at 150% a stored `inner_rect` size reopened the
+    /// window at 2/3 of its size, and each zoom change was recorded as a
+    /// resize. A zoom change without a resize must store nothing.
+    #[test]
+    fn a_zoom_change_without_a_resize_stores_nothing() {
+        let size = Vec2::new(1600.0, 960.0);
+        let mut observer = WindowObserver::default();
+        let stored = Some(window(1600.0, 960.0));
+        // Startup at 100%: seeds only.
+        assert_eq!(
+            observe_window(&mut observer, report(size, 1.0, 1.0), stored),
+            None
+        );
+        // The pass the zoom lands on: measured at 1.0, running at 1.5.
+        assert_eq!(
+            observe_window(&mut observer, report(size, 1.0, 1.5), stored),
+            None
+        );
+        // Steady at 150%, then back to 100% through the same transition.
+        for (measured, zoom) in [(1.5, 1.5), (1.5, 1.5), (1.5, 1.0), (1.0, 1.0)] {
+            assert_eq!(
+                observe_window(&mut observer, report(size, measured, zoom), stored),
+                None,
+                "measured at {measured}, running at {zoom}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resize_at_a_zoom_stores_the_unzoomed_size() {
+        let mut observer = WindowObserver::default();
+        let stored = Some(window(1600.0, 960.0));
+        let start = Vec2::new(1600.0, 960.0);
+        assert_eq!(
+            observe_window(&mut observer, report(start, 1.5, 1.5), stored),
+            None
+        );
+        let resized = Vec2::new(1800.0, 1000.0);
+        assert_eq!(
+            observe_window(&mut observer, report(resized, 1.5, 1.5), stored),
+            Some(window(1800.0, 1000.0))
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_its_restore_size() {
+        let mut observer = WindowObserver::default();
+        let stored = Some(window(1600.0, 960.0));
+        let start = Vec2::new(1600.0, 960.0);
+        assert_eq!(
+            observe_window(&mut observer, report(start, 1.0, 1.0), stored),
+            None
+        );
+        let mut maximized = report(Vec2::new(2560.0, 1400.0), 1.0, 1.0);
+        maximized.maximized = Some(true);
+        assert_eq!(
+            observe_window(&mut observer, maximized, stored),
+            Some(WindowPreference {
+                width: 1600.0,
+                height: 960.0,
+                maximized: true,
+            })
+        );
+    }
+
+    #[test]
+    fn preferences_retries_back_off_exponentially_to_the_cap() {
+        assert_eq!(preferences_write_delay(0), PREFERENCES_WRITE_INTERVAL);
+        let seconds: Vec<u64> = (1..=7)
+            .map(|n| preferences_write_delay(n).as_secs())
+            .collect();
+        assert_eq!(seconds, [2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(preferences_write_delay(u32::MAX), PREFERENCES_RETRY_CAP);
+    }
+
+    /// The regression: undoing a change during a failure streak left the
+    /// count up, so the next, unrelated failure waited the old backoff and
+    /// was not warned about. Settling returns to the normal interval and
+    /// makes the next failure the first of a new streak.
+    #[test]
+    fn a_settled_streak_restarts_at_the_normal_interval() {
+        let start = std::time::Instant::now();
+        let mut streak = WriteStreak::default();
+        assert!(streak.due(start));
+        for _ in 0..5 {
+            streak.attempted(start);
+            streak.failed();
+        }
+        // Five failures: the next attempt waits 32 s.
+        assert!(!streak.due(start + PREFERENCES_WRITE_INTERVAL));
+
+        streak.settled();
+        // Due one interval after the last attempt, not sooner.
+        assert!(!streak.due(start));
+        assert!(streak.due(start + PREFERENCES_WRITE_INTERVAL));
+        streak.attempted(start + PREFERENCES_WRITE_INTERVAL);
+        assert_eq!(streak.failed(), 1, "the next failure starts a new streak");
+    }
 }
