@@ -22,9 +22,14 @@ loaded by path; this file must stay beside it.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 from types import ModuleType
+
+# Must precede _load_checker(): the test runs inside the checkout, in CI and
+# locally, and must not leave an untracked __pycache__ beside the script.
+sys.dont_write_bytecode = True
 
 
 def _load_checker() -> ModuleType:
