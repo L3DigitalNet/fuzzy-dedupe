@@ -11,3 +11,5 @@ Moved the commit to a branch, force-pushed `main` back to `e8b3288` with the ope
 ## Lesson
 
 Blanket commit permission does not choose the admission route. Before committing anything other than handoff-only or T0 changes on `main`, open a draft PR and land it through `gh-workflow land`.
+
+Recurrence 2026-12-06: the owner's direct push `d6cf579` (`.claude/settings.json`) had no admission trailer and failed Format. `main` was reset to `0d80c2a` with approval and the change landed as PR #67. A settings-only edit still needs a pull request, because `.claude/settings.json` is not a handoff path.
