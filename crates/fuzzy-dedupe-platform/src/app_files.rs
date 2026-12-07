@@ -642,16 +642,54 @@ mod tests {
     use super::{AppFileError, AppFiles, is_plain_file};
     use crate::dirs::AppDirs;
 
-    /// Writer over fresh directories below the system temporary directory.
-    /// Unit tests get no `CARGO_TARGET_TMPDIR`, and every directory here is
-    /// created by the writer under test itself, so this module needs no
-    /// fixture-creation route of its own.
+    /// The build tree's scratch directory for this module, which
+    /// `cargo clean` removes.
+    ///
+    /// Not `std::env::temp_dir()`: C-09 forbids test code from deleting
+    /// files, so anything written outside the build tree stays forever. Not
+    /// `CARGO_TARGET_TMPDIR`: Cargo sets it only for integration tests and
+    /// benches. These tests cannot be integration tests because they inject
+    /// the clock and a mid-write failure through the private
+    /// `AppFiles::write_atomic_at`.
+    ///
+    /// The unit-test binary normally sits in `<profile>/deps/` (`target/debug`
+    /// or `target/<triple>/debug`), so the scratch root is `<profile>/tmp/`.
+    /// When its directory is not named `deps` (a nextest archive, a relocated
+    /// binary), the binary's own directory is used instead of guessing at the
+    /// layout. There is deliberately no fallback to the system temporary
+    /// directory: a test that cannot place its files in the build tree fails
+    /// rather than litters.
+    fn scratch_root() -> PathBuf {
+        let exe = std::env::current_exe()
+            .expect("the test binary's path, to place scratch files in the build tree");
+        let bin_dir = exe
+            .parent()
+            .expect("the directory holding the test binary, to place scratch files");
+        let base = if bin_dir.file_name().is_some_and(|name| name == "deps") {
+            bin_dir
+                .parent()
+                .expect("the profile directory above the test binary's deps directory")
+        } else {
+            bin_dir
+        };
+        let root = base.join("tmp").join("fuzzy-dedupe-platform-unit");
+        assert!(
+            !root.starts_with(std::env::temp_dir()),
+            "scratch root {} would land in the system temporary directory",
+            root.display()
+        );
+        root
+    }
+
+    /// Writer over fresh directories below [`scratch_root`]. Every directory
+    /// here is created by the writer under test itself, so this module needs
+    /// no fixture-creation route of its own.
     fn fresh(tag: &str) -> (AppDirs, AppFiles) {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!(
+        let root = scratch_root().join(format!(
             "fuzzy-dedupe-app-files-{tag}-{}-{nanos}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
