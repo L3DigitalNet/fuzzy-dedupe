@@ -13,7 +13,7 @@ validate_amendments = false
 
 [standards.markdown-tooling]
 enabled = true
-version = "1.16"
+version = "1.17"
 
 [standards.markdown-tooling.config]
 contract_version = "1.1"
@@ -35,7 +35,7 @@ reason = "The Agent Handoff package locks these skill files."
 
 [standards.project-spec]
 enabled = true
-version = "1.11"
+version = "1.12"
 
 [standards.project-spec.config]
 contract_version = "1.1"
@@ -44,7 +44,7 @@ default_profile = "standard"
 
 [standards.cli-documentation]
 enabled = true
-version = "1.6"
+version = "1.7"
 
 [standards.cli-documentation.config]
 contract_version = "1.0"
@@ -63,7 +63,7 @@ harnesses = ["codex"]
 
 [standards.github-workflow]
 enabled = true
-version = "1.10"
+version = "1.12"
 
 [standards.github-workflow.config]
 organization = "L3DigitalNet"
