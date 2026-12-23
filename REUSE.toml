@@ -6,7 +6,7 @@
 # file's origin (plan D-012), as established by the T4 origin ledger, not its
 # standards update policy:
 #   (a) original project files: 2026 L3Digital LLC, GPL-3.0-only;
-#   (b) copied unchanged from L3DigitalNet/project-standards v5.29.0: its
+#   (b) copied unchanged from L3DigitalNet/project-standards v5.31.0: its
 #       holder and license (LICENSE line 68, "Copyright 2026 L3DigitalNet");
 #   (c) block- or key-managed files, and create-only scaffolds the project has
 #       since edited: both holders, GPL-3.0-only AND Apache-2.0;
@@ -27,7 +27,7 @@
 
 version = 1
 
-# D-012 class (b): whole-file managed copies from project-standards v5.29.0;
+# D-012 class (b): whole-file managed copies from project-standards v5.31.0;
 # each file's SHA-256 equals its content_digest in .standards/lock.toml.
 [[annotations]]
 path = [

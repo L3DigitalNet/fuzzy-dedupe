@@ -1,9 +1,9 @@
 [project_standards]
 schema_version = "1.1"
 catalog = "5"
-release = "5.29.0"
-catalog_digest = "sha256:0c5d933bf61fd25de917f5eb906b0bbf600f432fb901f537ab625245a8a3b5fa"
-config_digest = "sha256:8ec800edba4d3ecf9ec80cd8f3e45d051d58bcb3c1166a09f6868f1ce0f7e864"
+release = "5.31.0"
+catalog_digest = "sha256:d4e34c6937756a8515ee30ecf7f7a7b5af13e49c06584b7fba1e8adea34396d8"
+config_digest = "sha256:0c6ee96b36272f371341ad557c75c02f93922a82c38012528e6387feef364dcc"
 
 [standards.adr]
 requested = "1.6"
@@ -14,37 +14,37 @@ effective_config_digest = "sha256:d6ee536c6c4a10c397e38aa4e78a36d6a51462b227a780
 
 [standards.agent-handoff]
 requested = "latest"
-resolved = "1.17"
+resolved = "1.19"
 selection = "stable"
-payload_digest = "sha256:d70b2ef33c5de487f36fba445b33f7bb51196cb2770cd96cb1eff08d558007e8"
+payload_digest = "sha256:137dbffb11b17e499de517e803ba74070b32a89fc8d8e9f7094b2139dc9cdd95"
 effective_config_digest = "sha256:676a70cb6c2d81bf479ca76e92e6f11b5d67be360038b366676c103953c805e5"
 
 [standards.cli-documentation]
-requested = "1.6"
-resolved = "1.6"
+requested = "1.7"
+resolved = "1.7"
 selection = "exact"
-payload_digest = "sha256:7c6e609bdccdf526cb1426b817b26efcc5622552138ac5e826d917aad91c09ba"
-effective_config_digest = "sha256:f468155ebc87979f1dbad12ae07ad3424eaf9122664df42d3e388078c1974cdc"
+payload_digest = "sha256:6bfdc287c841bb0ef8c54829ecdc47dbbddf672a7514df59645e9adb0ff3601b"
+effective_config_digest = "sha256:0b2b3f5566e54fa67026f602e34e1d2a60833fa5b8b3f48f9c5667b8979dd522"
 
 [standards.github-workflow]
-requested = "1.10"
-resolved = "1.10"
+requested = "1.12"
+resolved = "1.12"
 selection = "exact"
-payload_digest = "sha256:93c2d40b83875ea82f98cec17567c667eca5327e68b81006a661e3cfa4ad2b99"
+payload_digest = "sha256:833a0a20e15522db8c2b464ce683655fa831986c822c1f0b20ca32b495536342"
 effective_config_digest = "sha256:13d4795e7bb8b9682e52aa23823d691836f87e339c6644c38541823107c03bbf"
 
 [standards.markdown-tooling]
-requested = "1.16"
-resolved = "1.16"
+requested = "1.17"
+resolved = "1.17"
 selection = "exact"
-payload_digest = "sha256:78264cc6f3ebcc0f0aafeeb8bbe155ddb41b9c7d1c3ce902086f56893dd5b146"
-effective_config_digest = "sha256:5a1e62c04421977c8c36adc2a149f757c78744f0223e45edc965db4d6c574064"
+payload_digest = "sha256:4234b3d40a583ff460a2f37bab37e466ad1d77ff40823afcbb43b1e0da787ea3"
+effective_config_digest = "sha256:8ba65e8ef3a59490b03bc1670ed06edfd5d831b06550844080b49d7bae8af06d"
 
 [standards.project-spec]
-requested = "1.11"
-resolved = "1.11"
+requested = "1.12"
+resolved = "1.12"
 selection = "exact"
-payload_digest = "sha256:cb239f1ff669c38000da6b42be203c1dc6d094b089304a5b0280c1b8045dd081"
+payload_digest = "sha256:cbc77b9f8f6fb08cc7950dc0af0cd930330ed9e5972156f99fc7419561ea7f25"
 effective_config_digest = "sha256:240adb5f5e828731a8aeb16e7af742c8e2665896ebc51040ec5708641e8bef30"
 
 [standards.project-toolbox]
@@ -59,11 +59,11 @@ path = ".agents/hooks/agent-handoff/session-start"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:7cf697baae84f44da5d317b5e74a31e146071e29a806ce0e2b46f0382c06e5d7"
-content_digest = "sha256:7cf697baae84f44da5d317b5e74a31e146071e29a806ce0e2b46f0382c06e5d7"
+semantic_digest = "sha256:288a6621a16cf96ccd73fe1b48130a3cb8949c54a1c17534c157cbc740f446b2"
+content_digest = "sha256:288a6621a16cf96ccd73fe1b48130a3cb8949c54a1c17534c157cbc740f446b2"
 mode = "0755"
 created_container = true
 
@@ -72,7 +72,7 @@ path = ".agents/skills/agent-handoff/SKILL.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:82336b73771c0d21b47c45476d6372ec8991c6e707c6cab97a9bdae96ed316b1"
@@ -84,7 +84,7 @@ path = ".agents/skills/agent-handoff/agents/openai.yaml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:1b78fb94b81aad4df0bbf149a6d4c47b887fbe31e19818723bde5579ec33413c"
@@ -96,11 +96,11 @@ path = ".agents/skills/github-workflow/SKILL.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:fa0ede8f086902f4882f698605cea228415a3434f9235d38c2f6be5e2cdfe4a3"
-content_digest = "sha256:fa0ede8f086902f4882f698605cea228415a3434f9235d38c2f6be5e2cdfe4a3"
+semantic_digest = "sha256:4957c2fd6d23250639a0896adaee9927244958d6643a886adf14ecfcbb7b7542"
+content_digest = "sha256:4957c2fd6d23250639a0896adaee9927244958d6643a886adf14ecfcbb7b7542"
 created_container = true
 
 [[artifacts]]
@@ -108,7 +108,7 @@ path = ".agents/skills/github-workflow/agents/openai.yaml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:b4a95c41144530b3694e71ab4662de3031bca3c7ef9b9b7a963a5038003998f1"
@@ -120,11 +120,11 @@ path = ".agents/skills/github-workflow/bin/gh-workflow"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:6868b345a31a320f3fd0762893a9d86a83120f5f9a4d45411fae2ec5f4d69c01"
-content_digest = "sha256:6868b345a31a320f3fd0762893a9d86a83120f5f9a4d45411fae2ec5f4d69c01"
+semantic_digest = "sha256:69190383ee6b2b12ce8e35de26f14d646aa1f27cb879707db08f6e3b7479f344"
+content_digest = "sha256:69190383ee6b2b12ce8e35de26f14d646aa1f27cb879707db08f6e3b7479f344"
 mode = "0755"
 created_container = true
 
@@ -133,7 +133,7 @@ path = ".agents/skills/github-workflow/references/field-vocabulary.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:4600470727d00ea16c0cde3233175b9aaf830ec3dec57fd1f7bf4b7523b7993c"
@@ -145,7 +145,7 @@ path = ".agents/skills/github-workflow/references/issue-structure.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:1a0d0c7fbcc01a3e9d255e1c1f2cad83d85fc28be6766e758baf66544068f465"
@@ -157,7 +157,7 @@ path = ".agents/skills/github-workflow/references/org-schema.yaml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:b8170049e40fd944a3dd78a8b7ab9d153feda90b6df42445863fae5ece03da99"
@@ -169,11 +169,11 @@ path = ".agents/skills/github-workflow/references/pr-standard.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:5dd705ea18f339ba44ddc104d03e4781307573d90f29e29cee8ddfbe3964b4f8"
-content_digest = "sha256:5dd705ea18f339ba44ddc104d03e4781307573d90f29e29cee8ddfbe3964b4f8"
+semantic_digest = "sha256:18cfe909144fb89c6acc18c4b9b32fb9bd8859c0f9f0269831dbe7a1a066efc6"
+content_digest = "sha256:18cfe909144fb89c6acc18c4b9b32fb9bd8859c0f9f0269831dbe7a1a066efc6"
 created_container = true
 
 [[artifacts]]
@@ -181,7 +181,7 @@ path = ".agents/skills/github-workflow/references/review-checklist.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:95ca943ecfc018b7b07f942b7c452cca1a218fc9a7068a951080d363062a808b"
@@ -193,11 +193,11 @@ path = ".agents/skills/github-workflow/references/summary-format.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:6e26f8d19e37f41babb7b1da9ff5aa3779e9caf3a1636c999ec276d078dbcb65"
-content_digest = "sha256:6e26f8d19e37f41babb7b1da9ff5aa3779e9caf3a1636c999ec276d078dbcb65"
+semantic_digest = "sha256:64046d2d820865ffc47a9f9d4d765d29300d95c7dc4eaaad080940c003ef8b3a"
+content_digest = "sha256:64046d2d820865ffc47a9f9d4d765d29300d95c7dc4eaaad080940c003ef8b3a"
 created_container = true
 
 [[artifacts]]
@@ -229,7 +229,7 @@ path = ".claude/skills/agent-handoff/SKILL.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:82336b73771c0d21b47c45476d6372ec8991c6e707c6cab97a9bdae96ed316b1"
@@ -241,11 +241,11 @@ path = ".claude/skills/github-workflow/SKILL.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:fa0ede8f086902f4882f698605cea228415a3434f9235d38c2f6be5e2cdfe4a3"
-content_digest = "sha256:fa0ede8f086902f4882f698605cea228415a3434f9235d38c2f6be5e2cdfe4a3"
+semantic_digest = "sha256:4957c2fd6d23250639a0896adaee9927244958d6643a886adf14ecfcbb7b7542"
+content_digest = "sha256:4957c2fd6d23250639a0896adaee9927244958d6643a886adf14ecfcbb7b7542"
 created_container = true
 
 [[artifacts]]
@@ -253,11 +253,11 @@ path = ".claude/skills/github-workflow/bin/gh-workflow"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:6868b345a31a320f3fd0762893a9d86a83120f5f9a4d45411fae2ec5f4d69c01"
-content_digest = "sha256:6868b345a31a320f3fd0762893a9d86a83120f5f9a4d45411fae2ec5f4d69c01"
+semantic_digest = "sha256:69190383ee6b2b12ce8e35de26f14d646aa1f27cb879707db08f6e3b7479f344"
+content_digest = "sha256:69190383ee6b2b12ce8e35de26f14d646aa1f27cb879707db08f6e3b7479f344"
 mode = "0755"
 created_container = true
 
@@ -266,7 +266,7 @@ path = ".claude/skills/github-workflow/references/field-vocabulary.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:4600470727d00ea16c0cde3233175b9aaf830ec3dec57fd1f7bf4b7523b7993c"
@@ -278,7 +278,7 @@ path = ".claude/skills/github-workflow/references/issue-structure.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:1a0d0c7fbcc01a3e9d255e1c1f2cad83d85fc28be6766e758baf66544068f465"
@@ -290,7 +290,7 @@ path = ".claude/skills/github-workflow/references/org-schema.yaml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:b8170049e40fd944a3dd78a8b7ab9d153feda90b6df42445863fae5ece03da99"
@@ -302,11 +302,11 @@ path = ".claude/skills/github-workflow/references/pr-standard.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:5dd705ea18f339ba44ddc104d03e4781307573d90f29e29cee8ddfbe3964b4f8"
-content_digest = "sha256:5dd705ea18f339ba44ddc104d03e4781307573d90f29e29cee8ddfbe3964b4f8"
+semantic_digest = "sha256:18cfe909144fb89c6acc18c4b9b32fb9bd8859c0f9f0269831dbe7a1a066efc6"
+content_digest = "sha256:18cfe909144fb89c6acc18c4b9b32fb9bd8859c0f9f0269831dbe7a1a066efc6"
 created_container = true
 
 [[artifacts]]
@@ -314,7 +314,7 @@ path = ".claude/skills/github-workflow/references/review-checklist.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:95ca943ecfc018b7b07f942b7c452cca1a218fc9a7068a951080d363062a808b"
@@ -326,11 +326,11 @@ path = ".claude/skills/github-workflow/references/summary-format.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "source"
 policy = "managed"
-semantic_digest = "sha256:6e26f8d19e37f41babb7b1da9ff5aa3779e9caf3a1636c999ec276d078dbcb65"
-content_digest = "sha256:6e26f8d19e37f41babb7b1da9ff5aa3779e9caf3a1636c999ec276d078dbcb65"
+semantic_digest = "sha256:64046d2d820865ffc47a9f9d4d765d29300d95c7dc4eaaad080940c003ef8b3a"
+content_digest = "sha256:64046d2d820865ffc47a9f9d4d765d29300d95c7dc4eaaad080940c003ef8b3a"
 created_container = true
 
 [[artifacts]]
@@ -350,7 +350,7 @@ path = ".codex/config.toml"
 adapter = "toml"
 scope = "keyed-set:/hooks/SessionStart#matcher=startup|resume|clear|compact"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:b730710515d57f945b9541a89d2ee3c2482a37b4f1781c09fa6b9763ce6bef05"
@@ -363,7 +363,7 @@ adapter = "editorconfig"
 scope = "property:$global#root"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/root"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:18d10c7d2b4b04aaf04254d1ae5d655a5dc0407cbcdd5a8c3986e985370f36ee"
@@ -376,7 +376,7 @@ adapter = "editorconfig"
 scope = "property:*#charset"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/global-charset"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:d98383a6cb0943d0f3b771d8bf29de73aac12e12bdcea69140c3cdc493f55b30"
@@ -389,7 +389,7 @@ adapter = "editorconfig"
 scope = "property:*#end_of_line"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/global-end-of-line"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:c8b65fc15ea0c7911e3abe010ae974bab6d9db25ee4a6a7b4e6adc430f37985b"
@@ -402,7 +402,7 @@ adapter = "editorconfig"
 scope = "property:*#indent_size"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/global-indent-size"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:cc11310c456c3690d5a74c23aa31cc25b4e74cdae146c71e54ad9dbc1d109fde"
@@ -415,7 +415,7 @@ adapter = "editorconfig"
 scope = "property:*#indent_style"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/global-indent-style"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:6845cfa533c61a5eafa685e996c9ea37d2c6443cacedb28c3eed0156fcdbc488"
@@ -428,7 +428,7 @@ adapter = "editorconfig"
 scope = "property:*#insert_final_newline"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/global-final-newline"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:18d10c7d2b4b04aaf04254d1ae5d655a5dc0407cbcdd5a8c3986e985370f36ee"
@@ -441,7 +441,7 @@ adapter = "editorconfig"
 scope = "property:*#trim_trailing_whitespace"
 owners = ["markdown-tooling"]
 shared_identity = "editorconfig/global-trailing-whitespace"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:18d10c7d2b4b04aaf04254d1ae5d655a5dc0407cbcdd5a8c3986e985370f36ee"
@@ -453,7 +453,7 @@ path = ".editorconfig"
 adapter = "editorconfig"
 scope = "property:*.md#indent_size"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:cc11310c456c3690d5a74c23aa31cc25b4e74cdae146c71e54ad9dbc1d109fde"
@@ -465,7 +465,7 @@ path = ".editorconfig"
 adapter = "editorconfig"
 scope = "property:*.md#indent_style"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:85bd93ed6b151e5258fb73c81c18d745d1a1b1c418eed9b32f6bba00a75a326a"
@@ -477,7 +477,7 @@ path = ".editorconfig"
 adapter = "editorconfig"
 scope = "property:*.md#trim_trailing_whitespace"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:076de6e730df0b4c3860877a0f619c6ac11f8aefd78313ac793a2a703c026869"
@@ -489,7 +489,7 @@ path = ".editorconfig"
 adapter = "editorconfig"
 scope = "property:*.{yml,yaml}#indent_size"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:cc11310c456c3690d5a74c23aa31cc25b4e74cdae146c71e54ad9dbc1d109fde"
@@ -501,7 +501,7 @@ path = ".editorconfig"
 adapter = "editorconfig"
 scope = "property:*.{yml,yaml}#indent_style"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:85bd93ed6b151e5258fb73c81c18d745d1a1b1c418eed9b32f6bba00a75a326a"
@@ -513,7 +513,7 @@ path = ".github/workflows/format.yml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:199841f680b979f61c1a99ecda6d24f4f039784d5b44cbf88b80d13b8d1c3567"
@@ -525,7 +525,7 @@ path = ".github/workflows/lint-markdown.yml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:594c76478f6f448731a556f7b22118cf4be7e3e00a0b3602ce89c0a99bd25d53"
@@ -537,11 +537,11 @@ path = ".github/workflows/validate-specs.yml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["project-spec"]
-versions = { project-spec = "1.11" }
+versions = { project-spec = "1.12" }
 provenance = "provider"
 policy = "managed"
-semantic_digest = "sha256:dd3cc398f3f4264aba826e88b9c5f911d0cd6b930343b361ac2604a6b1a8e89b"
-content_digest = "sha256:dd3cc398f3f4264aba826e88b9c5f911d0cd6b930343b361ac2604a6b1a8e89b"
+semantic_digest = "sha256:2cba12549426af5d25c83007d757bf274e7af281516ac7f4ea4e2b4307d53fbe"
+content_digest = "sha256:2cba12549426af5d25c83007d757bf274e7af281516ac7f4ea4e2b4307d53fbe"
 created_container = true
 
 [[artifacts]]
@@ -549,7 +549,7 @@ path = ".markdownlint.json"
 adapter = "whole-file"
 scope = "$file"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:c6a0217de8adbab6e24038f98577de8fa2f90062b873cc97b6bd2c09f89dba2b"
@@ -561,7 +561,7 @@ path = ".prettierrc.json"
 adapter = "whole-file"
 scope = "$file"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:aa5c52bc44dc778a8842fc0bf5619f1f72f168d9dde297083fbbb0c372467b6b"
@@ -573,7 +573,7 @@ path = ".standards/packages/agent-handoff/policy.toml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "managed"
 semantic_digest = "sha256:ca67fa9232375073d9dec834af6053057f31069ca83054e61948d2738a6e3e92"
@@ -585,11 +585,11 @@ path = ".standards/packages/github-workflow/policy.toml"
 adapter = "whole-file"
 scope = "$file"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "provider"
 policy = "managed"
-semantic_digest = "sha256:fdfb98346516263fc8213da3789f02e7673dcb0e010343afe640608aa1f1cbb3"
-content_digest = "sha256:fdfb98346516263fc8213da3789f02e7673dcb0e010343afe640608aa1f1cbb3"
+semantic_digest = "sha256:d3a753384a9c735b4b6f6d641152537fff409d270cb8482aab4779a93ba9bfa5"
+content_digest = "sha256:d3a753384a9c735b4b6f6d641152537fff409d270cb8482aab4779a93ba9bfa5"
 created_container = true
 
 [[artifacts]]
@@ -622,7 +622,7 @@ adapter = "jsonc"
 scope = "set:/recommendations#value=DavidAnson.vscode-markdownlint"
 owners = ["markdown-tooling"]
 shared_identity = "vscode-extension/davidanson-vscode-markdownlint"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:78643a2bac04eb88085f6b65b053bda6607ecc70f2ea57175f03e95f6818ba68"
@@ -635,7 +635,7 @@ adapter = "jsonc"
 scope = "set:/recommendations#value=esbenp.prettier-vscode"
 owners = ["markdown-tooling"]
 shared_identity = "vscode-extension/esbenp-prettier-vscode"
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:a217903a7c1559e838e695fde2214c4626b0e0eaf83f65ad84afbe7f25a2379a"
@@ -647,7 +647,7 @@ path = ".vscode/settings.json"
 adapter = "jsonc"
 scope = "key:/[json]/editor.defaultFormatter"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:a217903a7c1559e838e695fde2214c4626b0e0eaf83f65ad84afbe7f25a2379a"
@@ -659,7 +659,7 @@ path = ".vscode/settings.json"
 adapter = "jsonc"
 scope = "key:/[jsonc]/editor.defaultFormatter"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:a217903a7c1559e838e695fde2214c4626b0e0eaf83f65ad84afbe7f25a2379a"
@@ -671,7 +671,7 @@ path = ".vscode/settings.json"
 adapter = "jsonc"
 scope = "key:/[markdown]/editor.defaultFormatter"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:a217903a7c1559e838e695fde2214c4626b0e0eaf83f65ad84afbe7f25a2379a"
@@ -683,7 +683,7 @@ path = ".vscode/settings.json"
 adapter = "jsonc"
 scope = "key:/[markdown]/editor.formatOnSave"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
@@ -695,7 +695,7 @@ path = ".vscode/settings.json"
 adapter = "jsonc"
 scope = "key:/[yaml]/editor.defaultFormatter"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:a217903a7c1559e838e695fde2214c4626b0e0eaf83f65ad84afbe7f25a2379a"
@@ -707,7 +707,7 @@ path = "AGENTS.md"
 adapter = "markdown-block"
 scope = "block:agent-handoff"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "provider"
 policy = "managed"
 semantic_digest = "sha256:632f927e3f1b4e9b02ab5d86cfbd4d802fe8079db8bfd77f42a63a92fbdb095d"
@@ -719,11 +719,11 @@ path = "AGENTS.md"
 adapter = "markdown-block"
 scope = "block:github-workflow"
 owners = ["github-workflow"]
-versions = { github-workflow = "1.10" }
+versions = { github-workflow = "1.12" }
 provenance = "provider"
 policy = "managed"
-semantic_digest = "sha256:1d65608be99e8e69b92d7009532c7c1b841269f5307f73f9faf2d45c1ed5fb13"
-content_digest = "sha256:1d65608be99e8e69b92d7009532c7c1b841269f5307f73f9faf2d45c1ed5fb13"
+semantic_digest = "sha256:69296c411696e6af0cc290930d8a6008525ad4721751cdb81fbd3564279123cd"
+content_digest = "sha256:69296c411696e6af0cc290930d8a6008525ad4721751cdb81fbd3564279123cd"
 created_container = true
 
 [[artifacts]]
@@ -731,11 +731,11 @@ path = "AGENTS.md"
 adapter = "markdown-block"
 scope = "block:markdown-tooling"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
-semantic_digest = "sha256:9e28da944d10948f8b6c053fedef4853812d34a24604ff8a0244354e418211b7"
-content_digest = "sha256:9e28da944d10948f8b6c053fedef4853812d34a24604ff8a0244354e418211b7"
+semantic_digest = "sha256:5e71210a6aad6cec8274a90de5d972264696afcb9db5faea1d1173d215c97dd1"
+content_digest = "sha256:5e71210a6aad6cec8274a90de5d972264696afcb9db5faea1d1173d215c97dd1"
 created_container = true
 
 [[artifacts]]
@@ -743,11 +743,11 @@ path = "CLAUDE.md"
 adapter = "markdown-block"
 scope = "block:markdown-tooling"
 owners = ["markdown-tooling"]
-versions = { markdown-tooling = "1.16" }
+versions = { markdown-tooling = "1.17" }
 provenance = "provider"
 policy = "managed"
-semantic_digest = "sha256:9e28da944d10948f8b6c053fedef4853812d34a24604ff8a0244354e418211b7"
-content_digest = "sha256:9e28da944d10948f8b6c053fedef4853812d34a24604ff8a0244354e418211b7"
+semantic_digest = "sha256:5e71210a6aad6cec8274a90de5d972264696afcb9db5faea1d1173d215c97dd1"
+content_digest = "sha256:5e71210a6aad6cec8274a90de5d972264696afcb9db5faea1d1173d215c97dd1"
 created_container = true
 
 [[artifacts]]
@@ -755,7 +755,7 @@ path = "docs/STATUS.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:c8d09bffbe11fc4fb7fe8ab436d1dddfb7833e841c66f61a736801bb34006c43"
@@ -767,7 +767,7 @@ path = "docs/TODO.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:1cbe5a4895c15c42f7a4099530c9e3e7b1cd68fd1ce7b6b53f3d0756c41b32b2"
@@ -791,7 +791,7 @@ path = "docs/handoff/architecture.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:fd220a05318e64291f586c751f72ec88009f3f41588765c6e62bd04ca442ec44"
@@ -803,7 +803,7 @@ path = "docs/handoff/bugs/.gitkeep"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
@@ -815,7 +815,7 @@ path = "docs/handoff/conventions.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:7422c934d55aef47ab16c07fae4970a138b3536e6eaced8e2de7c80c2d37ca5e"
@@ -827,7 +827,7 @@ path = "docs/handoff/credentials.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:309b0ce0ee61d8dbf9df30b7cb0f1690ca560c3015cc1827b50a497b10596cbe"
@@ -839,7 +839,7 @@ path = "docs/handoff/deployed.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:ed162b739e68d633f4f866619eccf369bc89e1ed702762d5a850814049254730"
@@ -851,7 +851,7 @@ path = "docs/handoff/sessions/.gitkeep"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
@@ -863,7 +863,7 @@ path = "docs/handoff/specs-plans.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:3deae94b64e50060346f27a46b4e1141d3a72337433f7a9afdcf6744326e7fda"
@@ -875,7 +875,7 @@ path = "docs/handoff/state.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["agent-handoff"]
-versions = { agent-handoff = "1.17" }
+versions = { agent-handoff = "1.19" }
 provenance = "source"
 policy = "create-only"
 semantic_digest = "sha256:b7b6297cb69f1620b39366f27185a539e6902a4124102a132a9ffe7aa32bb780"
@@ -887,7 +887,7 @@ path = "docs/usage.md"
 adapter = "whole-file"
 scope = "$file"
 owners = ["cli-documentation"]
-versions = { cli-documentation = "1.6" }
+versions = { cli-documentation = "1.7" }
 provenance = "provider"
 policy = "create-only"
 semantic_digest = "sha256:91c608329a999c2224de94b0e0dbf12304a0f404d09f8eaf3e6acdd684451e30"

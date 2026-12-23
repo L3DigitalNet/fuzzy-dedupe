@@ -50,9 +50,9 @@ Read {timestamp} · {open_issue_count} open issues · {open_pr_count} open PRs
 
 ## Pull requests
 
-| PR       | Title   | Governing work   | State   | CI   | Findings   |
-| -------- | ------- | ---------------- | ------- | ---- | ---------- |
-| {number} | {title} | {governing_work} | {state} | {ci} | {findings} |
+| PR       | Title   | Governing issue   | State   | CI   | Risk notes   |
+| -------- | ------- | ----------------- | ------- | ---- | ------------ |
+| {number} | {title} | {governing_issue} | {state} | {ci} | {risk_notes} |
 ```
 
 Section rules:
@@ -60,7 +60,7 @@ Section rules:
 - **Scope header.** `{target}` is the repository or the scope actually queried; `{timestamp}` is when live state was read, not when the summary was written. Counts describe what the tables below contain.
 - **Needs attention.** The six categories above, in that order, one line per work item per category. Categories with no members are omitted; when all six are empty, keep the section and say so in one line rather than dropping it.
 - **Issues.** `Size / Severity` carries `Severity` for Bugs and `Size` for every other Type — one column, because Severity is the value that column asks for on a Bug. A Bug pins both fields (see the pinning matrix in [field-vocabulary.md](field-vocabulary.md)); the column reports `Severity` and its `Size` simply is not surfaced here.
-- **Pull requests.** `Governing work` is the declared `Final: #N`, `Supporting: #N`, or `Standalone`, or `—` when the PR declares nothing; an undeclared relationship is also a PR admission finding.
+- **Pull requests.** `Governing issue` is the Issue a `Final: #N` or `Supporting: #N` declaration names, or `—` for a Standalone PR or one that declares nothing; an undeclared relationship is also a PR admission finding. `CI` is `passing`, `failing`, `pending`, or `—` when the head reports no CI, judged with the Merge gate's required-check rules ([pr-standard.md](pr-standard.md#required-check-evidence)); it never reads `passing` while a base branch's enforcement is unknown.
 
 A summary is a read. It never mutates anything.
 
@@ -123,4 +123,30 @@ Receipt rules:
 }
 ```
 
-`result` is one of `clear`, `domain-finding`, `usage`, or `operational-failure`. `gate` is the phase a gate ran against, and null for commands that are not gates. Each mutation step reports `completed`, `skipped`, `pending`, or `failed`, so an interrupted paired command shows exactly how far it got. Human output compresses one line per work item per category; the JSON retains every finding, and `summary` may add an `items` projection without dropping any.
+`result` is one of `clear`, `domain-finding`, `usage`, or `operational-failure`, matching exit codes `0`, `1`, `2`, and `3`. A single issue or pull-request read that GitHub answers with a different number, or with none (for example after a transferred issue redirects), is an operational failure: `github answered the request for issue #N with issue #M`. `close --pr` stops before its first write; online `admission` reports the same case as `GHW-ADMISSION-PR-UNVERIFIED`. `gate` is the phase a gate ran against, and null for commands that are not gates. Each mutation step reports `completed`, `skipped`, `pending`, or `failed`, so an interrupted paired command shows exactly how far it got. Human output compresses one line per work item per category; the JSON retains every finding, and `summary` may add an `items` projection without dropping any.
+
+## Output bounds
+
+Every GitHub-supplied string is encoded before it is printed or written to the envelope: C0 and C1 controls (newlines included), bidirectional overrides, embeddings, isolates, and the directional marks U+061C, U+200E, and U+200F, zero-width and line-separator layout characters, and invalid UTF-8 each become one U+FFFD per run, so the output is always valid UTF-8 and a remote value cannot forge a line. A literal U+FFFD in the remote text is kept. The encoded value is then cut on a rune boundary to its budget, and a cut value ends in `…` (3 more bytes).
+
+| Text | Budget |
+| --- | --- |
+| A relayed GitHub error message | 200 bytes |
+| A remote value inside a tool sentence: URL, state, login, ref, path | 200 bytes |
+| A displayed field: title, Issue Type, field name or value | 1,024 bytes |
+| One finding message or remediation | 2,048 bytes |
+| One step message | 8,192 bytes |
+| The landing-proof command, after shell quoting | 4,096 bytes |
+| The whole stderr error text | 4,096 bytes |
+| GraphQL error messages relayed | 5, then `(and N more)` |
+| Paths the landing-proof command lists | 20 |
+
+Display bounds never change a decision. Readiness and convergence compare GitHub's original values, and `check --issue`, `close`, `reopen`, `merge`, `land`, and `close --pr` refuse with exit 3 an Issue whose native state, state reason, Issue Type, or any Issue Field name or value the encoding would alter. One altered value makes the whole Issue undecidable, even a field the decision does not read; correct it on GitHub and rerun.
+
+The landing-proof step `land` reports has this shape, each argument shell-quoted where needed:
+
+```text
+merged as {sha}; verify with `git fetch origin {base} && git --literal-pathspecs diff origin/{base} {head} -- {paths}` (empty output is the proof)
+```
+
+`--literal-pathspecs` stops a file named like pathspec magic from emptying the diff. A path that cannot be printed unaltered (a control or layout character, invalid UTF-8, a U+FFFD, or over 200 bytes) is never listed, nor is a path past the twentieth or past the command budget; the step then says how many changed paths are not listed and need checking separately.

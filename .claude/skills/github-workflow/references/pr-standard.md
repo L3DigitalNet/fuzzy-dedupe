@@ -17,7 +17,7 @@ A commit authored onto a governed branch is admitted by exactly one of four clas
 | Admission class | Trailer | Written by |
 | --- | --- | --- |
 | T0 | `Workflow-Admission: T0` | you, standing behind the predicate below |
-| Pull request | `Workflow-Admission: PR #N` | `merge --pr N`, into the merge or squash commit it creates |
+| Pull request | `Workflow-Admission: PR #N` | `merge --pr N`, into the merge or squash commit it creates; a merge commit also admits the topic commits it brought in. A rebase landing gets no trailer, so its commits are unadmitted |
 | Handoff | `Workflow-Admission: handoff` | you, for a commit that touches only the handoff paths |
 | Release | `Workflow-Admission: release`, or a subject beginning with `release_subject_prefix` | the repository's own release tooling |
 
@@ -70,9 +70,34 @@ Everything that is not T0, handoff, or release begins as a draft pull request. D
 
 ### What enforces this, and what does not
 
-`gh-workflow admission --branch B [--since REF] [--offline]` classifies every commit in a range by the rules above, exits nonzero listing the commits no class admits, and names for each one the trailer or route that would have satisfied it. It verifies a `PR #N` trailer against the merged pull request when it is authenticated; `--offline` falls back to the trailer alone. `admission_floor` names the commit-ish where enforcement begins, because adoption cannot rewrite history and a permanently red control is an ignored control.
+`gh-workflow admission --branch B [--since REF] [--offline]` classifies every commit in `floor..B` by the rules above, exits 1 listing the commits no class admits, and names for each one the trailer or route that would have satisfied it.
+
+- **`B` is one ref name or one commit id:** a branch, a remote-tracking ref such as `origin/testing`, a full `refs/…` name, or a SHA. A revision expression is refused (`..` or `...`, `^`, `~`, `@{`, `:`, a leading `-`, or whitespace), as is a name that resolves to no commit.
+- **The floor is exclusive.** `admission_floor` (or `--since`) names the last commit exempt from enforcement, so the floor commit itself is never classified. Set it to the last pre-adoption commit, as a fixed SHA; a moving ref such as the branch name never selects a commit. Until the first commit after the floor lands the range is empty and `admission` exits 1 with `GHW-ADMISSION-EMPTY-RANGE`, so a CI job wired up in the adoption change stays red until the next commit. The floor exists because adoption cannot rewrite history and a permanently red control is an ignored control.
+- **Merge commits admit their topic commits.** `admission` walks `B`'s first-parent chain. A mainline merge commit carrying a valid `Workflow-Admission: PR #N` trailer admits every in-range commit it brought in through its other parents and counts as one pull-request admission; a commit two merges brought in belongs to the first. A merge without a valid pull-request trailer, a T0 merge included, admits nothing, and the commits it brought in keep their own classification.
+- **The trailer must be the message's final paragraph and must follow the subject;** a message whose only paragraph is the trailer declares nothing.
+- **Two assurance levels.** Offline, a well-formed `PR #N` trailer is trusted as written, including when it admits a merge's topic commits, so an offline pass shows every commit is declared, not that the declarations are authentic. Authenticated, `admission` also proves that GitHub's answer is about pull request N, that N is merged (its `merged` and `merged_at` agree), that this commit is N's merge commit, and that N merged into `B` or `integration_branch`.
+- **Full history is required.** A shallow checkout is refused, so a CI job needs `fetch-depth: 0`.
 
 The `release` class is admitted on the author's word alone: neither an explicit `Workflow-Admission: release` trailer nor a subject matching `release_subject_prefix` is checked against the paths the commit touches, the branch it lands on, or any version change. It records the release route rather than enforcing it, so keep the prefix narrow enough that ordinary work cannot match it.
+
+#### Admission findings
+
+Every code below exits 1. The first three are refusals that print no report; the rest are findings on a commit, or on the run.
+
+| Code | Meaning | Clears when |
+| --- | --- | --- |
+| `GHW-ADMISSION-BRANCH-INVALID` | `--branch` (or `integration_branch`) is a revision expression or resolves to no commit | you pass one existing ref name or commit id |
+| `GHW-ADMISSION-SHALLOW` | the checkout's history is truncated, so nothing can be attested | the full history is fetched (`git fetch --unshallow`, or `fetch-depth: 0`) |
+| `GHW-ADMISSION-FLOOR-UNRELATED` | the floor is not an ancestor of `B` | the floor names a commit on `B` |
+| `GHW-ADMISSION-EMPTY-RANGE` | `floor..B` holds no commit, so the run attests nothing | a commit lands after a fixed floor, or the floor is corrected |
+| `GHW-ADMISSION-MISSING` | no trailer and no other class admits the commit | the commit is repaired, the floor moves past it, or the operator decides |
+| `GHW-ADMISSION-TRAILER-INVALID` / `-TRAILER-CONFLICT` | the trailer is malformed, or the commit declares more than one class | the commit carries exactly one valid trailer |
+| `GHW-ADMISSION-HANDOFF-UNDECLARED` / `-HANDOFF-MIXED` / `-HANDOFF-DISABLED` | a handoff-only commit without its trailer; a handoff trailer on a commit touching any other path, or none; a handoff trailer where `handoff_admission = "none"` | the commit's paths and trailer agree |
+| `GHW-ADMISSION-PR-DUPLICATE` | the commit declares a `PR #N` an older commit in the range already declared; one pull request lands once | the trailer names the pull request that actually admitted the commit |
+| `GHW-ADMISSION-PR-NOT-MERGED` | online, the cited pull request is not merged (or its `merged` and `merged_at` disagree), or this commit is not its merge commit | the trailer names the pull request that actually admitted the commit |
+| `GHW-ADMISSION-PR-BASE` | online, the cited pull request merged into a branch that is neither `B` nor `integration_branch` | the change lands through a pull request whose base is governed |
+| `GHW-ADMISSION-PR-UNVERIFIED` | online, GitHub answered about a different pull request than the trailer cites | a rerun gets an answer about the cited pull request, or you accept trailer-only evidence with `--offline` |
 
 Nothing runs it for you. This package contributes no workflow to `.github/`, so a repository that has not wired `admission` into its own CI has the rule and no coverage — that gap is stated here rather than implied away. Retrospectively, `git log --grep 'Workflow-Admission: T0'` still enumerates every direct admission for an on-demand audit. There is no routine report and no standing register of admitted commits.
 
@@ -124,6 +149,17 @@ The value is one of exactly `R1 Low`, `R2 Moderate`, `R3 High`, or `R4 Critical`
 
 `Change risk` measures how dangerous it is to implement the change incorrectly. `R1 Low` takes normal tests and review; `R2 Moderate` adds an acceptance-criteria trace and focused regression coverage; `R3 High` adds independent review, negative testing, and explicit rollback consideration. **`R4 Critical` requires evidence, in the Summary or Acceptance coverage, of all four of:** a plan agreed before implementation, a recovery or rollback procedure, negative testing, and independent verification. `R4 Critical` requires no ceremonial Issue and no second approval — the controls are technical, not procedural. [review-checklist.md](review-checklist.md) carries the review ladder these values drive.
 
+## Required-check evidence
+
+The Merge gate (`check --pr N --through merge`, `merge`, `land`) and the summary's CI column judge a head commit's required checks the same way. Repository rulesets and branch protection decide which checks are required; the tool only reads that answer.
+
+- **Requirements.** Required names come from rulesets and from classic protection's `contexts` and `checks` together. A check pinned to an app (classic `app_id`, ruleset `integration_id`) is satisfied only by that app's runs; an unpinned check accepts any app's run, or a commit status alone.
+- **One effective result per check.** Runs replace each other only within one provable producer (one GitHub Actions workflow, otherwise one check suite), and the newest start time wins there. A queued run with no start time is pending. Results from different producers that disagree, or that tie on start time and disagree, cannot be ordered and block with `GHW-PR-MERGE-CHECK-AMBIGUOUS`.
+- **Commit statuses count.** A failing commit status with a required check's name blocks even beside a passing run.
+- **Some evidence never satisfies a check.** A `workflow_dispatch` run never counts, so dispatch-only evidence reads `GHW-PR-MERGE-CHECK-MISSING`. A run the tool cannot classify (no app or an empty `app` object, no identifiable workflow run, a job URL naming workflow run 0, or contradictory identity) never counts as a success, and if it reports anything else it blocks with `GHW-PR-MERGE-CHECK-AMBIGUOUS`.
+- **An unreadable read is an error, not absent evidence.** A 404, a `null` or malformed body, a failed later page, a missing or changing `total_count`, or an entry without an id on a check-run, commit-status, or workflow-run read exits 3. A ruleset or protection response that is `null` or malformed, or a rule with no `type`, is unknown enforcement (`GHW-PR-MERGE-ENFORCEMENT-UNKNOWN`), which blocks merge.
+- **The CI column matches Merge.** It reads `passing`, `failing`, or `pending`, and `—` when the commit reports no CI. It can differ from the Merge gate only through checks nothing requires. It never reads `passing` while a base branch's enforcement is unknown: evidence that would otherwise pass reads `pending`, failing evidence still reads `failing`, and no evidence still reads `—`.
+
 ## Lifecycle coherence
 
 The governing Issue's `Workflow` field is the sole lifecycle authority for governed work. A PR is evidence; merging is an event, not a lifecycle write.
@@ -139,7 +175,7 @@ The governing Issue's `Workflow` field is the sole lifecycle authority for gover
 | Supporting or Standalone PR merged | Lifecycle-neutral; never authorizes `Done` |
 | Final PR closed unmerged | No lifecycle outcome is inferred; `close --pr N --as OUTCOME --reason S` records an explicit disposition and converges the Issue |
 
-Closing an open Final without a merge is the one PR closure this package owns end to end: it writes an immutable `Final-Disposition: VALUE` / `Reason: S` comment on the PR before closing it, so the abandonment carries its reason permanently.
+Closing an open Final without a merge is the one PR closure this package owns end to end: it writes an immutable disposition record on the PR before closing it, so the abandonment carries its reason permanently. A record is a comment whose first line is exactly `Final-Disposition: VALUE` (VALUE is the `--as` token) and whose second line is exactly `Reason: S`. A marker on any later line, inside a code fence, indented, or without its `Reason:` line is ordinary discussion, and `check`, `receipt`, and `close --pr` read the same comment the same way. Convergence requires both the Issue's `Workflow` and its native state: closed for `dropped`, open for every other outcome. `close --pr` refuses before writing anything when the declared governing item is a pull request or does not resolve, or when a nonterminal outcome meets an Issue that is neither open nor closed.
 
 ## Follow-up work
 

@@ -16,7 +16,7 @@ Use the repo-local `agent-handoff` skill at session startup and closeout. Do not
 <!-- markdownlint-disable MD025 -->
 # GitHub Workflow
 
-This repository's work belongs to the `L3DigitalNet` organization. Route every GitHub work-state action through the table below; every row is a `gh-workflow` subcommand unless it says raw `gh`. Load the `github-workflow` skill for triage, a schema audit, T0 or relationship judgment, or rare recovery.
+This repository's work belongs to the `L3DigitalNet` organization. Route every GitHub work-state action through this table; every row is a `gh-workflow` subcommand unless it says raw `gh`. Load the `github-workflow` skill for triage, a schema audit, T0 or relationship judgment, or rare recovery.
 
 | Action | Command |
 | --- | --- |
@@ -26,17 +26,17 @@ This repository's work belongs to the `L3DigitalNet` organization. Route every G
 | Check or read an issue or PR | `check`/`receipt --issue N` or `--pr N`; `check --pr N --through PHASE` |
 | Summary / schema audit | `summary` / `audit` |
 | Open a draft PR | raw `gh pr create --draft --body-file PATH` |
-| Ready, then merge | `ready --pr N` / `merge --pr N [--method M] [--auto]` |
+| Ready, then merge | `ready --pr N` / `merge --pr N [--method M] [--auto]`; both: `land --pr N` |
 | Close an open Final unmerged | `close --pr N --as OUTCOME --reason S` |
 | Classify admission | `admission --branch B [--offline]` |
 
-All ten accept `--output human|json`; the binary is at `.agents/skills/github-workflow/bin/gh-workflow` and its `.claude/` twin, and its refusals name valid values. These rules bind even when the skill was never loaded:
+All accept `--output human|json`; the binary is at `.agents/skills/github-workflow/bin/gh-workflow` and its `.claude/` twin; its refusals name valid values. These rules bind even if the skill was never loaded:
 
 - An operator instruction is sufficient authority for the action it names. You author acceptance criteria and admit work to `Ready`; open state never implies it.
 - Every commit on a governed branch carries one `Workflow-Admission` trailer: `T0` (trivial prose repair, no protected surface), `PR #N` (written by `merge`), `handoff` (touches only `docs/handoff/**`, `docs/STATUS.md`, `docs/TODO.md`), or `release`. A commit mixing handoff and other paths is not handoff: like all other work it starts as a draft PR declaring `Final: #N`, `Supporting: #N`, or `Standalone` under `## Governing work`.
 - Keep terminal state paired: `Done` closes as completed, `Dropped` as not planned; reopen returns a nonterminal `Workflow` value.
 - Never create shadow state labels, mutate organization schema, or bypass live enforcement.
-- A related finding you can address this session needs no issue: fix it here when this repository owns it, file it against the owning upstream repository, ask the operator only when it needs its own session.
+- A related finding you can address this session needs no issue: fix it here when this repository owns it, file it against the owning upstream repository, ask the operator only if it needs its own session.
 
 <!-- markdownlint-enable MD025 -->
 <!-- END project-standards:github-workflow -->
@@ -82,6 +82,8 @@ git ls-files -z -- ':(glob)**/*.md' ':(glob,exclude).pytest_cache/**' ':(glob,ex
 ```
 
 Never lint a bare recursive glob: it descends into any independent Git repository checked out below this one.
+
+These checks read the Git index, so a new or reconciled file is covered only once staged (`git add`; no commit needed). After a fresh adoption, stage the reconciled outputs before running them.
 
 Run the enabled checks before claiming completion.
 <!-- markdownlint-enable MD025 -->
