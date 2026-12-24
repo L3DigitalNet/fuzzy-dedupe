@@ -98,7 +98,6 @@ path = [
   ".vscode/extensions.json",
   ".vscode/settings.json",
   "AGENTS.md",
-  "CLAUDE.md",
   "docs/STATUS.md",
   "docs/TODO.md",
   "docs/handoff/conventions.md",
