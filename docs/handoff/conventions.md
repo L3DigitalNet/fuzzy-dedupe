@@ -23,7 +23,7 @@ Add stable project patterns with identifiers that are never renumbered.
 
 - Rust legs go to `rust-engineer`, or to `rust-implementer` for mechanical edits.
 - egui and UI legs that need Figma detail go to `ui-engineer`; verification of Rust or UI claims goes to `rust-verifier`.
-- Every other leg keeps its global role. The role table is in `CLAUDE.md` "Project subagents"; definitions are in `.claude/agents/`.
+- Every other leg keeps its global role. The role table is in `AGENTS.md` "Project subagents"; definitions are in `.claude/agents/`.
 - When a global source role changes in agent-configs, update its project copy in the same change.
 
 ## C3: Snapshot baselines come only from CI
