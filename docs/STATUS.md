@@ -20,7 +20,7 @@
 - EV-001 (font fallback) and EV-006 (CI snapshots) predate T40 to T43, and EV-002 predates PR #68; T27 reruns them or records equivalence (REQ-046).
 - EV-002, the design review (`docs/evidence/ms-1/design-review.md`): all 19 frames pass in 48 captures on KDE; the owner signs at T27.
 - The CI `ui-test` job renders 32 snapshot baselines (33 tests) on Mesa lavapipe with embedded fonts.
-- Catalog 5 is configured with seven packages under Project Standards 5.29.0.
+- Catalog 5 is configured with seven packages; `.standards/lock.toml` names the Project Standards release.
 - Codex has project-scoped Figma and Context7 MCP servers in `.codex/config.toml`; its `figma-*` skills are local and untracked (C1 in [conventions](handoff/conventions.md)).
 - Rust 1.96.0 is pinned in `rust-toolchain.toml`; `.rexec.toml` pins nextest, deny, and audit binaries. The MS-0 Cargo workspace and CI gates exist.
 - rexec cannot converge a declared `rust` tool (L3DigitalNet/rexec#26), so the worker uses its own rustup.
