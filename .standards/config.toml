@@ -14,7 +14,7 @@ validate_amendments = false
 
 [standards.markdown-tooling]
 enabled = true
-version = "1.17"
+version = "1.18"
 
 [standards.markdown-tooling.config]
 contract_version = "1.1"
